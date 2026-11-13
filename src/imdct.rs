@@ -150,9 +150,9 @@ fn imdct_cos(n: usize, i: usize, k: usize) -> f64 {
 /// inline cosine produced, and the products are summed in the same
 /// `k = 0..18` order, so the transform result is bit-for-bit identical
 /// to evaluating the cosine per sample.
-static LONG_COS: std::sync::LazyLock<[[f64; LONG_N / 2]; LONG_N]> =
+static LONG_COS: std::sync::LazyLock<Box<[[f64; LONG_N / 2]; LONG_N]>> =
     std::sync::LazyLock::new(|| {
-        let mut m = [[0.0f64; LONG_N / 2]; LONG_N];
+        let mut m = Box::new([[0.0f64; LONG_N / 2]; LONG_N]);
         for (i, row) in m.iter_mut().enumerate() {
             for (k, slot) in row.iter_mut().enumerate() {
                 *slot = imdct_cos(LONG_N, i, k);
@@ -164,9 +164,9 @@ static LONG_COS: std::sync::LazyLock<[[f64; LONG_N / 2]; LONG_N]> =
 /// Precomputed IMDCT cosine matrix for the short transform (`n = 12`):
 /// `SHORT_COS[i][k] = imdct_cos(12, i, k)`, `i = 0..12`, `k = 0..6`.
 /// Same bit-identical / same-summation-order guarantee as [`LONG_COS`].
-static SHORT_COS: std::sync::LazyLock<[[f64; SHORT_N / 2]; SHORT_N]> =
+static SHORT_COS: std::sync::LazyLock<Box<[[f64; SHORT_N / 2]; SHORT_N]>> =
     std::sync::LazyLock::new(|| {
-        let mut m = [[0.0f64; SHORT_N / 2]; SHORT_N];
+        let mut m = Box::new([[0.0f64; SHORT_N / 2]; SHORT_N]);
         for (i, row) in m.iter_mut().enumerate() {
             for (k, slot) in row.iter_mut().enumerate() {
                 *slot = imdct_cos(SHORT_N, i, k);
@@ -178,9 +178,9 @@ static SHORT_COS: std::sync::LazyLock<[[f64; SHORT_N / 2]; SHORT_N]> =
 /// [`LONG_COS`] transposed (`LONG_COS_T[k][i] = imdct_cos(36, i, k)`) —
 /// identical bit patterns, laid out so [`imdct_long`] can run with `k`
 /// outermost and touch 36 consecutive coefficients per input line.
-static LONG_COS_T: std::sync::LazyLock<[[f64; LONG_N]; LONG_N / 2]> =
+static LONG_COS_T: std::sync::LazyLock<Box<[[f64; LONG_N]; LONG_N / 2]>> =
     std::sync::LazyLock::new(|| {
-        let mut m = [[0.0f64; LONG_N]; LONG_N / 2];
+        let mut m = Box::new([[0.0f64; LONG_N]; LONG_N / 2]);
         for (k, row) in m.iter_mut().enumerate() {
             for (i, slot) in row.iter_mut().enumerate() {
                 *slot = imdct_cos(LONG_N, i, k);
@@ -191,9 +191,9 @@ static LONG_COS_T: std::sync::LazyLock<[[f64; LONG_N]; LONG_N / 2]> =
 
 /// [`SHORT_COS`] transposed (`SHORT_COS_T[k][i] = imdct_cos(12, i, k)`)
 /// — identical bit patterns, `k`-outer layout for [`imdct_short`].
-static SHORT_COS_T: std::sync::LazyLock<[[f64; SHORT_N]; SHORT_N / 2]> =
+static SHORT_COS_T: std::sync::LazyLock<Box<[[f64; SHORT_N]; SHORT_N / 2]>> =
     std::sync::LazyLock::new(|| {
-        let mut m = [[0.0f64; SHORT_N]; SHORT_N / 2];
+        let mut m = Box::new([[0.0f64; SHORT_N]; SHORT_N / 2]);
         for (k, row) in m.iter_mut().enumerate() {
             for (i, slot) in row.iter_mut().enumerate() {
                 *slot = imdct_cos(SHORT_N, i, k);

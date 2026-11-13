@@ -130,9 +130,9 @@ pub fn n_coefficient(i: usize, k: usize) -> f64 {
 /// The transpose lays the table out so the matrixing loop can run with
 /// `k` outermost (see [`synth_row`]) and touch 64 consecutive
 /// coefficients per input sample.
-static N_MATRIX_T: std::sync::LazyLock<[[f64; 64]; NUM_SUBBANDS]> =
+static N_MATRIX_T: std::sync::LazyLock<Box<[[f64; 64]; NUM_SUBBANDS]>> =
     std::sync::LazyLock::new(|| {
-        let mut m = [[0.0f64; 64]; NUM_SUBBANDS];
+        let mut m = Box::new([[0.0f64; 64]; NUM_SUBBANDS]);
         for (k, row) in m.iter_mut().enumerate() {
             for (i, slot) in row.iter_mut().enumerate() {
                 *slot = n_coefficient(i, k);
