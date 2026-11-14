@@ -31,7 +31,7 @@
 use oxideav_core::{
     CodecId, CodecParameters, Decoder, Demuxer, Error, Frame, Packet, RuntimeContext, SampleFormat,
 };
-use oxideav_mp3::{parse_header, ChannelMode, Mp3Demuxer, Mp3Encoder};
+use oxideav_mp3::{ChannelMode, Mp3Demuxer, Mp3Encoder, parse_header};
 
 use std::f32::consts::PI;
 use std::io::Cursor;
@@ -113,10 +113,10 @@ fn decode_packets(packets: &[Packet], sample_rate: u32, channels: u16) -> Vec<i1
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
                     for plane in &a.data {
-                        for chunk in plane.chunks_exact(4) {
-                            out.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ])));
+                        for chunk in plane.as_chunks::<4>().0 {
+                            out.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
+                                *chunk,
+                            )));
                         }
                     }
                 }

@@ -25,8 +25,20 @@ fn a_cut_last_frame_is_a_packet() {
     let mut data = layer1(6);
     data.truncate(data.len() - 20);
     let mut d = Mp3Demuxer::open(Box::new(Cursor::new(data))).expect("open");
-    let packets: Vec<_> = std::iter::from_fn(|| d.next_packet().ok()).map(|p| (p.pts.unwrap(), p.data.len())).collect();
-    assert_eq!(packets, [(0, 48), (384, 48), (768, 48), (1152, 48), (1536, 48), (1920, 28)]);
+    let packets: Vec<_> = std::iter::from_fn(|| d.next_packet().ok())
+        .map(|p| (p.pts.unwrap(), p.data.len()))
+        .collect();
+    assert_eq!(
+        packets,
+        [
+            (0, 48),
+            (384, 48),
+            (768, 48),
+            (1152, 48),
+            (1536, 48),
+            (1920, 28)
+        ]
+    );
 }
 
 #[test]

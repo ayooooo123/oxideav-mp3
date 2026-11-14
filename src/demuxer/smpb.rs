@@ -40,7 +40,9 @@ pub(super) fn read(input: &mut dyn ReadSeek) -> Option<Counts> {
     let mut found = Found::default();
     let mut start = 0u64;
     for _ in 0..MAX_TAGS {
-        let Ok(Some(length)) = tag(input, start, &mut found) else { break };
+        let Ok(Some(length)) = tag(input, start, &mut found) else {
+            break;
+        };
         start += length;
     }
     found.comment.or(found.user).flatten()
@@ -58,7 +60,8 @@ fn number(bytes: &[u8], synchsafe: bool) -> Option<usize> {
         if synchsafe && b > 127 {
             return None;
         }
-        n.checked_mul(if synchsafe { 128 } else { 256 })?.checked_add(b as usize)
+        n.checked_mul(if synchsafe { 128 } else { 256 })?
+            .checked_add(b as usize)
     })
 }
 
@@ -79,7 +82,8 @@ fn counts(text: &str) -> Option<Counts> {
         if p < end && matches!(b[p], b'+' | b'-') {
             p += 1;
         }
-        if p + 2 < end && b[p] == b'0' && (b[p + 1] | 0x20) == b'x' && b[p + 2].is_ascii_hexdigit() {
+        if p + 2 < end && b[p] == b'0' && (b[p + 1] | 0x20) == b'x' && b[p + 2].is_ascii_hexdigit()
+        {
             p += 2;
         }
         let digits = p;
@@ -119,9 +123,17 @@ fn tag(input: &mut dyn ReadSeek, start: u64, found: &mut Found) -> Result<Option
     if &header[..3] != b"ID3" || header[3] == 0xff || header[4] == 0xff {
         return Ok(None);
     }
-    let Some(size) = number(&header[6..10], true) else { return Ok(None) };
+    let Some(size) = number(&header[6..10], true) else {
+        return Ok(None);
+    };
     let (version, flags) = (header[3], header[5]);
-    let length = 10 + size as u64 + if version == 4 && flags & 0x10 != 0 { 10 } else { 0 };
+    let length = 10
+        + size as u64
+        + if version == 4 && flags & 0x10 != 0 {
+            10
+        } else {
+            0
+        };
     if !matches!(version, 2..=4) || version == 2 && flags & 0x40 != 0 {
         return Ok(Some(length));
     }
@@ -150,7 +162,9 @@ fn tag(input: &mut dyn ReadSeek, start: u64, found: &mut Found) -> Result<Option
         }
         let mut extended = [0u8; 4];
         input.read_exact(&mut extended)?;
-        let Some(n) = number(&extended, version == 4) else { return Ok(Some(length)) };
+        let Some(n) = number(&extended, version == 4) else {
+            return Ok(Some(length));
+        };
         at += n as u64 + if version == 3 { 4 } else { 0 };
         if n < 6 || at > end {
             return Ok(Some(length));
@@ -176,7 +190,11 @@ fn tag(input: &mut dyn ReadSeek, start: u64, found: &mut Found) -> Result<Option
         }
         at += size as u64;
         let comment = matches!(id, b"COMM" | b"COM");
-        let wanted = if comment { found.comment.is_none() } else { matches!(id, b"TXXX" | b"TXX") && found.user.is_none() };
+        let wanted = if comment {
+            found.comment.is_none()
+        } else {
+            matches!(id, b"TXXX" | b"TXX") && found.user.is_none()
+        };
         if !wanted || size > MAX_TAG_BYTES {
             continue;
         }
@@ -187,15 +205,27 @@ fn tag(input: &mut dyn ReadSeek, start: u64, found: &mut Found) -> Result<Option
         let mut single = Vec::with_capacity(10 + n);
         single.extend_from_slice(b"ID3");
         single.extend_from_slice(&[version, 0, if version == 4 { flags & 0x80 } else { 0 }]);
-        single.extend_from_slice(&[((n >> 21) & 127) as u8, ((n >> 14) & 127) as u8, ((n >> 7) & 127) as u8, (n & 127) as u8]);
+        single.extend_from_slice(&[
+            ((n >> 21) & 127) as u8,
+            ((n >> 14) & 127) as u8,
+            ((n >> 7) & 127) as u8,
+            (n & 127) as u8,
+        ]);
         single.extend_from_slice(&frame[..header_len]);
         single.resize(10 + n, 0);
         input.read_exact(&mut single[10 + header_len..])?;
-        let Ok((parsed, _)) = oxideav_id3::parse_tag(&single) else { continue };
+        let Ok((parsed, _)) = oxideav_id3::parse_tag(&single) else {
+            continue;
+        };
         for frame in parsed.frames {
             match frame {
-                Id3Frame::Comment { lang, description, text }
-                    if found.comment.is_none() && description.eq_ignore_ascii_case("iTunSMPB") && language_ok(lang) =>
+                Id3Frame::Comment {
+                    lang,
+                    description,
+                    text,
+                } if found.comment.is_none()
+                    && description.eq_ignore_ascii_case("iTunSMPB")
+                    && language_ok(lang) =>
                 {
                     found.comment = Some(counts(&text));
                 }
@@ -221,10 +251,21 @@ mod tests {
         assert_eq!(counts(itunes), Some((0x210, 0x86A, 0x66486)));
         // A sign and a 0x count toward the 16 characters; a field may end at
         // any character but a hex digit, and fields need no space before a sign.
-        assert_eq!(counts("0 +0x210 86A 66486xyz"), Some((0x210, 0x86A, 0x66486)));
+        assert_eq!(
+            counts("0 +0x210 86A 66486xyz"),
+            Some((0x210, 0x86A, 0x66486))
+        );
         assert_eq!(counts("0+210+86A+66486"), Some((0x210, 0x86A, 0x66486)));
-        assert_eq!(counts("0 210 86A 0000000000066486F"), None, "cut short at 16 digits");
-        assert_eq!(counts("0 +0x00000000000210 86A 1"), None, "cut short by its 0x");
+        assert_eq!(
+            counts("0 210 86A 0000000000066486F"),
+            None,
+            "cut short at 16 digits"
+        );
+        assert_eq!(
+            counts("0 +0x00000000000210 86A 1"),
+            None,
+            "cut short by its 0x"
+        );
         assert_eq!(counts("0,210,86A,1"), None);
         assert_eq!(counts("0 210 86A"), None);
         assert_eq!(counts("0 -1 86A 1"), None, "negative wraps past 2^40");
@@ -234,7 +275,14 @@ mod tests {
 
     #[test]
     fn comment_languages_follow_ffmpegs_keys() {
-        for ok in [*b"eng", *b"und", *b"XXX", *b"123", [0, 0, 0], [0, b'e', b'n']] {
+        for ok in [
+            *b"eng",
+            *b"und",
+            *b"XXX",
+            *b"123",
+            [0, 0, 0],
+            [0, b'e', b'n'],
+        ] {
             assert!(language_ok(ok), "{ok:?}");
         }
         for bad in [[b'e', 0, 0], [b'e', b'n', 0]] {

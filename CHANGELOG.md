@@ -6,17 +6,22 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Changed
-
-- **Decoder output is planar float, as FFmpeg's `mp3float`** (PearTube
-  fork): `SampleFormat::F32P` at full scale ±1.0, reported through
-  `Decoder::output_audio_format`, instead of S16 rounded from the same
-  synthesis. The 16-bit rounding alone held the decode to 78-80 dB against
-  FFmpeg; every FATE mp3-conformance stream FFmpeg 2da55bf can read is now
-  at 126-135 dB with its exact sample count (`he_free.bit` is free format,
-  which that FFmpeg cannot open).
-
 ### Fixed
+
+- **The demuxer keeps every frame across a mid-stream header change.**
+  A sampling-frequency switch (e.g. a 44.1 kHz file concatenated with a
+  32 kHz or 22.05 kHz one) used to drop every frame after it. Switches
+  of sampling frequency, MPEG version (MPEG-1 / MPEG-2 LSF / MPEG-2.5),
+  channel mode, bitrate and free-format slot count now frame completely;
+  ID3v2 tags, ID3v1 / TAG+ trailers and Xing / Info frames met
+  mid-stream are stepped over. A header that switches on a frame
+  boundary must be followed by one with its own key; a candidate found
+  by scanning must chain three more, so a resync cannot lock onto a
+  false sync in main data. A cut splice (a truncated last frame with the
+  next file starting inside it) drops the cut frame instead of
+  swallowing the next file's first frame. Layer II segments frame the
+  same way. The free-format length measurement is bounded
+  by the §2.4.2.3 free-format bitrate ceilings and re-runs at a switch.
 
 - **Frames FFmpeg decodes that were dropped** (follows FFmpeg 2da55bf
   `mpegaudiodec_template.c`, LGPL): a frame cut short by the end of the
@@ -34,8 +39,104 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   18 dB to FFmpeg's output; the encoder couples short band 12 too, so its
   intensity streams decode as intended under these rules.
 
+### Changed
+
+- **API hygiene: public error enums, growable enums and parsed /
+  author-side records are `#[non_exhaustive]`.** Future variants and
+  fields stop being semver-breaking. Error enums: `StreamEncodeError`,
+  `EncodeError`, `HeaderError`, `LameParseError`, `ReservoirError`,
+  `XingEmitError` (plus the hidden stage errors). Enums: `XingTagId`,
+  `QualityPreset`. Records: `Mp3FrameHeader`, `ModeExtension`, `Frame`,
+  `Mp3Tags`, `XingTag`, `LameTag`, `QualityPresetParams`,
+  `Model2WindowSwitch`, `Model2Layer3Granule`, `XminThresholds`,
+  `XingTagSpec`. Downstream `match`es on these need a wildcard arm and
+  struct literals must use the constructors. The spec-closed header
+  field enums (`MpegVersion`, `Layer`, `ChannelMode`, `Emphasis`,
+  `AnnexDSamplingRate`) stay exhaustive. The unused scaffold
+  `oxideav_mp3::Error` is now `#[doc(hidden)]`.
+
+- **Demuxer timestamps, duration and seeking are exact.** Packets keep
+  the `1 / f` time base of the first audio frame; across a switch the
+  running time is kept in 1 / 14 112 000 s units (the LCM of all MPEG
+  audio sampling frequencies) and floored to it, so `pts + duration` is
+  always the next `pts`. `open()` walks every frame header once:
+  `streams()[0].duration` is the exact sum of packet durations (it was a
+  bytes / bitrate estimate for CBR, and the first file's Xing count for
+  a spliced stream), and `seek_to` lands on the frame containing the
+  target — at or before it, per the `Demuxer` contract — through a
+  sparse frame index instead of a byte estimate plus forward resync.
+
+- **Decoder output is planar float, as FFmpeg's `mp3float`** (PearTube
+  fork): `SampleFormat::F32P` at full scale ±1.0, reported through
+  `Decoder::output_audio_format`, instead of S16 rounded from the same
+  synthesis. The 16-bit rounding alone held the decode to 78-80 dB against
+  FFmpeg; every FATE mp3-conformance stream FFmpeg 2da55bf can read is now
+  at 126-135 dB with its exact sample count (`he_free.bit` is free format,
+  which that FFmpeg cannot open).
+
+- **Fork behaviour kept across the upstream merge** (PearTube fork),
+  where both sides changed the same code. The registry decoder's
+  `output_params()` and `Frame::StreamParams` describe `F32P`, not
+  `S16P`. A change of output shape does not start a fresh decode
+  segment: the bit reservoir, IMDCT overlap and synthesis memory run on
+  across it, as FFmpeg's do. Cleared, the ISO `he_mode.bit` conformance
+  stream (which changes channel mode with its reservoir in use) fell from
+  129 dB to 9 dB against FFmpeg and a chain of concatenated files from
+  128 dB to 88 dB; a later segment therefore equals its standalone decode
+  only once the previous segment's tail has left the filterbank (one
+  1152-sample frame, or two 576-sample frames). In the demuxer the
+  header walk starts where FFmpeg's `mp3_read_header` starts audio, a
+  final frame the end of the file cuts short is still a packet, Layer I
+  and II streams are `mp1` and `mp2`, and gapless trims ride on the
+  packets; FATE mp3-conformance decodes are byte-identical to the
+  pre-merge fork.
+
 ### Added
 
+- `XingTagSpec::new(id)` plus `with_flags` / `with_frames` /
+  `with_bytes` / `with_toc` / `with_quality` builders (each field
+  setter also sets its flag bit) replace struct-literal construction.
+- `Mp3Demuxer::audio_frame_count()` and `framing_switch_count()`.
+- `tests/demuxer_splice.rs` + `tests/fixtures/splice/gen.sh` (segments
+  encoded with the black-box `ffmpeg` CLI, `ffprobe` frame-count
+  manifest).
+
+- **`Frame::StreamParams` on mid-stream shape changes** (oxideav-core
+  0.1.43). When a frame header changes the output shape (sample rate or
+  channel layout: concatenated files, MPEG-1 ↔ MPEG-2 LSF / MPEG-2.5,
+  mono ↔ stereo, stereo ↔ dual channel), `receive_frame` returns one
+  event after every frame of the old shape and right before the first
+  frame of the new one. Its payload equals `output_params()`, and the
+  generation has already moved. There is no event for the first shape
+  or for constant streams. The same rule holds after `reset()` and when
+  draining after `flush()`. A new shape starts a fresh decode segment
+  (bit reservoir, IMDCT overlap and synthesis memory cleared), so each
+  segment's PCM equals its standalone decode. A VBR bit-rate change,
+  free format, and `stereo` ↔ `joint_stereo` are not shape changes.
+  `tests/stream_params.rs` covers byte-concatenated libmp3lame fixtures
+  (`tests/fixtures/stream_params/gen.sh`). The encoder rejects the event
+  with `Error::Unsupported`.
+
+- **The registry decoder reports its output stream parameters**
+  (oxideav-core 0.1.42 `Decoder::output_params` /
+  `output_params_generation`): `sample_rate` and `channels` /
+  `channel_layout` from the frame headers (§2.4.2.3 `sampling_frequency`
+  under MPEG-1 / MPEG-2 LSF / MPEG-2.5, `mode`: mono, stereo / joint
+  stereo = `Stereo`, dual channel = `DiscreteN(2)`) and `sample_format`
+  `S16P` — what `receive_frame` emits, one little-endian `i16` plane per
+  channel (the construction-time `output` template said `S16`; it now
+  says `S16P` too). `None` until a header is parsed (container hints are
+  not facts), then the first header's shape before any frame returns —
+  a frame held back by the bit reservoir still announces it — and the
+  shape of the frame last returned afterwards. Each queued frame keeps
+  its own header's shape; the generation bumps when the first frame of a
+  new shape is returned (a chained stream switching rate or channel
+  layout; a `stereo` ↔ `joint_stereo` switch is not a change), and a `reset` keeps the answer until the next frame.
+  `tests/output_params.rs` pins libmp3lame fixtures at MPEG-1 44.1 kHz
+  stereo / 32 kHz mono, MPEG-2 22.05 kHz stereo / 16 kHz mono, MPEG-2.5
+  11.025 kHz mono / 8 kHz stereo (`tests/fixtures/output_params/gen.sh`)
+  against `ffprobe -show_streams` and the emitted planes, plus a chained
+  stream across all of them.
 - **Gapless playback as packet metadata**: `Demuxer::packet_metadata()
   .audio_trim` carries FFmpeg 2da55bf mp3dec.c's trims for a Layer III
   Xing / Info frame with a LAME, Lavf or Lavc extension (read after
@@ -137,6 +238,7 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- edition 2024, MSRV 1.95
 - `StreamEncodeError::LsfUnsupported` / `MixedBlocks8kUnsupported`
   docs and `Display` texts now say the variants are historical and
   no longer returned (r287 made the auto block-type walk

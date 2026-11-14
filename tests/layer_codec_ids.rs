@@ -35,7 +35,9 @@ fn layer_one_is_mp1() {
     assert_eq!(p.codec_id.as_str(), "mp1");
     assert_eq!(p.tag, Some(CodecTag::wave_format(0x0050)));
     assert_eq!((p.sample_rate, p.channels), (Some(32000), Some(1)));
-    let pts: Vec<_> = std::iter::from_fn(|| d.next_packet().ok()).map(|p| p.pts.unwrap()).collect();
+    let pts: Vec<_> = std::iter::from_fn(|| d.next_packet().ok())
+        .map(|p| p.pts.unwrap())
+        .collect();
     assert_eq!(pts, [0, 384, 768, 1152, 1536, 1920]);
 }
 
@@ -49,9 +51,29 @@ fn layer_two_is_mp2() {
 fn raw_layer_one_and_two_probe_with_four_frames() {
     for layer in [0b11, 0b10] {
         let four = stream(layer, 4);
-        assert_eq!(probe(&ProbeData { buf: &four, ext: None }), 75, "layer bits {layer:02b}");
-        assert_eq!(probe(&ProbeData { buf: &four, ext: Some("mpa") }), 100);
+        assert_eq!(
+            probe(&ProbeData {
+                buf: &four,
+                ext: None
+            }),
+            75,
+            "layer bits {layer:02b}"
+        );
+        assert_eq!(
+            probe(&ProbeData {
+                buf: &four,
+                ext: Some("mpa")
+            }),
+            100
+        );
         let three = stream(layer, 3);
-        assert_eq!(probe(&ProbeData { buf: &three, ext: None }), 0, "three frames are not enough");
+        assert_eq!(
+            probe(&ProbeData {
+                buf: &three,
+                ext: None
+            }),
+            0,
+            "three frames are not enough"
+        );
     }
 }

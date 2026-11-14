@@ -33,8 +33,8 @@
 
 use crate::frame::{ChannelMode, Emphasis, Layer, ModeExtension, Mp3FrameHeader, MpegVersion};
 use crate::side_info::{
-    BlockType, GranuleChannel, SideInfo, GRANULES, GRANULES_LSF, SIDE_INFO_BYTES_LSF_MONO,
-    SIDE_INFO_BYTES_LSF_STEREO, SIDE_INFO_BYTES_MONO, SIDE_INFO_BYTES_STEREO,
+    BlockType, GRANULES, GRANULES_LSF, GranuleChannel, SIDE_INFO_BYTES_LSF_MONO,
+    SIDE_INFO_BYTES_LSF_STEREO, SIDE_INFO_BYTES_MONO, SIDE_INFO_BYTES_STEREO, SideInfo,
 };
 
 /// A most-significant-bit-first bit writer over a growing byte buffer.
@@ -332,6 +332,7 @@ const SILENT_GRANULE_CHANNEL: GranuleChannel = GranuleChannel {
 
 /// Errors returned by the Phase 1 encode path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncodeError {
     /// The requested layer is not Layer III. The Phase 1 encoder writes
     /// Layer III frames only.

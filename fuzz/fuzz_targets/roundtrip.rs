@@ -46,13 +46,13 @@ use libfuzzer_sys::fuzz_target;
 use oxideav_core::{
     CodecId, CodecParameters, CodecRegistry, Decoder, Frame, Packet, Rational, TimeBase,
 };
+use oxideav_mp3::XingTagId;
 use oxideav_mp3::frame::{ChannelMode, FrameWalker};
 use oxideav_mp3::quality::QualityPreset;
 use oxideav_mp3::stream_encoder::{
-    Mp3Encoder, LSF_L3_BITRATE_LADDER_KBPS, MPEG1_L3_BITRATE_LADDER_KBPS,
+    LSF_L3_BITRATE_LADDER_KBPS, MPEG1_L3_BITRATE_LADDER_KBPS, Mp3Encoder,
 };
-use oxideav_mp3::xing_info::{flag_bit, XingTagSpec};
-use oxideav_mp3::XingTagId;
+use oxideav_mp3::xing_info::{XingTagSpec, flag_bit};
 
 const RATES: [u32; 9] = [
     44_100, 48_000, 32_000, 22_050, 24_000, 16_000, 11_025, 12_000, 8_000,
@@ -162,18 +162,11 @@ fuzz_target!(|data: &[u8]| {
         let _ = enc.enable_vbr(ladder[min_idx], ladder[max_idx]);
     }
     if toggles & 0x04 != 0 {
-        enc.enable_xing_info(XingTagSpec {
-            id: if seed_a & 1 == 0 {
+        enc.enable_xing_info(XingTagSpec::new(if seed_a & 1 == 0 {
                 XingTagId::Xing
             } else {
                 XingTagId::Info
-            },
-            flags: flag_bit::FRAMES | flag_bit::BYTES,
-            frames: None,
-            bytes: None,
-            toc: None,
-            quality: None,
-        });
+            }).with_flags(flag_bit::FRAMES | flag_bit::BYTES));
     }
     if toggles & 0x08 != 0 {
         let _ = enc.force_short_blocks_for_testing(true);

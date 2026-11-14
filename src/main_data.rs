@@ -87,10 +87,10 @@
 //! at offset 0 and extending through the byte at offset `L_i - 1`.
 
 use crate::frame::{Mp3FrameHeader, MpegVersion};
-use crate::huffman::{emit_huffman, encoder_region_boundaries, HuffmanEncodeError, NUM_LINES};
+use crate::huffman::{HuffmanEncodeError, NUM_LINES, emit_huffman, encoder_region_boundaries};
 use crate::scalefactors::{
-    is_intensity_stereo, write_lsf_channel, write_mpeg1_granule_channel, FrameScaleFactors,
-    MainDataWriter, ScaleFactors,
+    FrameScaleFactors, MainDataWriter, ScaleFactors, is_intensity_stereo, write_lsf_channel,
+    write_mpeg1_granule_channel,
 };
 use crate::side_info::SideInfo;
 
@@ -291,6 +291,7 @@ pub struct ScheduledFrame {
 
 /// Errors produced by the reservoir scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReservoirError {
     /// A frame's main-data length plus the running reservoir would
     /// overflow the §2.4.2.7 9-bit (MPEG-1, 511 bytes) or 8-bit

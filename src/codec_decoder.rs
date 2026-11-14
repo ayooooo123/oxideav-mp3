@@ -34,6 +34,24 @@
 //!   overlap memory so the next `send_packet` decodes as if it were the
 //!   first").
 //!
+//! ## Output shape and `Frame::StreamParams`
+//!
+//! [`output_params`](Decoder::output_params) describes the sample rate
+//! and channel layout the frame headers state, plus `F32P`. Each MP3
+//! frame has its own header, so a chained stream can change that shape
+//! at any frame: concatenated files, an MPEG-1 ↔ MPEG-2 LSF / MPEG-2.5
+//! switch, mono ↔ stereo, stereo ↔ dual channel. `receive_frame` then
+//! returns one [`Frame::StreamParams`] event carrying the new
+//! `output_params()`, after every queued frame of the old shape and
+//! immediately before the first frame of the new one. The generation
+//! moves with the event. The decoder's carry-over state (bit
+//! reservoir, IMDCT overlap, synthesis memory) runs on across a shape
+//! change, as FFmpeg's does: a stream may change its channel mode from
+//! one frame to the next (the ISO `he_mode` conformance stream does)
+//! with its reservoir in use. Bit-rate changes (VBR), free-format
+//! frames and the `stereo` ↔ `joint_stereo` distinction do not change
+//! the shape.
+//!
 //! The wrapper parses the packet's MP3 frame, walks the existing
 //! [`decode_huffman`] → [`requantize`] → [`alias_reduce`] →
 //! [`imdct_granule`] → [`synth_granule`] chain (per granule per
@@ -94,22 +112,22 @@
 use std::collections::VecDeque;
 
 use oxideav_core::{
-    AudioFormat, AudioFrame, CodecCapabilities, CodecId, CodecInfo, CodecParameters, CodecRegistry,
-    CodecTag, Decoder, Error, Frame, Packet, Result, SampleFormat,
+    AudioFormat, AudioFrame, ChannelLayout, CodecCapabilities, CodecId, CodecInfo, CodecParameters,
+    CodecRegistry, CodecTag, Decoder, Error, Frame, Packet, Result, SampleFormat,
 };
 
 use crate::alias::alias_reduce;
 use crate::codec_encoder::make_encoder;
 use crate::demuxer::{CODEC_ID_STR, WAVE_FORMAT_MP3};
-use crate::frame::{parse_header, Layer, Mp3FrameHeader, MpegVersion};
+use crate::frame::{Layer, Mp3FrameHeader, MpegVersion, parse_header};
 use crate::huffman::decode_huffman;
-use crate::imdct::{imdct_granule, ImdctState};
+use crate::imdct::{ImdctState, imdct_granule};
 use crate::reorder::reorder;
 use crate::requantize::requantize;
-use crate::scalefactors::{decode_scalefactors_after_gap, MainDataReader, Reservoir, ScaleFactors};
+use crate::scalefactors::{MainDataReader, Reservoir, ScaleFactors, decode_scalefactors_after_gap};
 use crate::side_info::parse_side_info;
 use crate::stream_encoder::SAMPLES_PER_FRAME_MPEG1;
-use crate::synth::{synth_granule, SynthState, PCM_PER_GRANULE};
+use crate::synth::{PCM_PER_GRANULE, SynthState, synth_granule};
 
 /// Build a boxed MPEG-1 / MPEG-2 LSF Audio Layer III [`Decoder`] from
 /// `params`.
@@ -185,10 +203,65 @@ pub struct Mp3CoreDecoder {
     /// FFmpeg's `s->granules[ch][0]` does, and granule 1's `scfsi` reuses
     /// them. Like FFmpeg's flush, `reset` leaves them.
     previous_granule0: [ScaleFactors; 2],
-    pending_frames: VecDeque<AudioFrame>,
+    /// Decoded frames awaiting `receive_frame`, each with the shape
+    /// its own frame header states.
+    pending_frames: VecDeque<(AudioFrame, AudioShape)>,
     /// Set once [`Decoder::flush`] has been called; `receive_frame`
     /// returns [`Error::Eof`] after `pending_frames` is empty.
     eof: bool,
+    /// The shape of the frame `receive_frame` returned last (`None`
+    /// before the first one).
+    shown: Option<AudioShape>,
+    /// Before the first frame: the shape the first parsed frame
+    /// header states (a frame held back by the bit reservoir still
+    /// announces it).
+    announced: Option<AudioShape>,
+    /// `Decoder::output_params_generation` — bumped (wrapping) when
+    /// the next queued frame's shape differs from the one last
+    /// returned, at the moment `receive_frame` returns the
+    /// [`Frame::StreamParams`] event announcing it.
+    generation: u64,
+}
+
+/// What one frame header fixes about the PCM it decodes to — exactly
+/// what [`Decoder::output_params`] describes, nothing more: the
+/// sampling frequency (§2.4.2.3 `sampling_frequency` under the
+/// version `ID` — MPEG-1, MPEG-2 LSF or MPEG-2.5) and the channel
+/// layout the §2.4.2.3 `mode` implies. Every frame carries its own
+/// header, so any frame of a chained / concatenated stream may change
+/// it.
+///
+/// Header fields that do **not** change the PCM's shape are not part
+/// of it: `bitrate_index` (a VBR stream changes it frame to frame; a
+/// free-format frame has index `0`), `padding_bit`, `mode_extension`,
+/// `protection_bit`, `emphasis`, and the `stereo` ↔ `joint_stereo`
+/// distinction (both decode to the same L, R pair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioShape {
+    sample_rate: u32,
+    layout: ChannelLayout,
+}
+
+impl AudioShape {
+    fn of(hdr: &Mp3FrameHeader) -> Self {
+        Self {
+            sample_rate: hdr.sample_rate_hz,
+            layout: layout_of_mode(hdr.mode),
+        }
+    }
+}
+
+/// §2.4.2.3 `mode` → the layout of the decoded planes:
+/// `single_channel` = mono; `stereo` / `joint_stereo` = L, R;
+/// `dual_channel` = two independent programmes, not a left/right
+/// pair (`DiscreteN(2)`).
+fn layout_of_mode(mode: crate::frame::ChannelMode) -> ChannelLayout {
+    use crate::frame::ChannelMode;
+    match mode {
+        ChannelMode::SingleChannel => ChannelLayout::Mono,
+        ChannelMode::Stereo | ChannelMode::JointStereo => ChannelLayout::Stereo,
+        ChannelMode::DualChannel => ChannelLayout::DiscreteN(2),
+    }
 }
 
 impl std::fmt::Debug for Mp3CoreDecoder {
@@ -212,6 +285,9 @@ impl Mp3CoreDecoder {
             previous_granule0: [ScaleFactors::default(); 2],
             pending_frames: VecDeque::new(),
             eof: false,
+            shown: None,
+            announced: None,
+            generation: 0,
         }
     }
 
@@ -482,18 +558,48 @@ impl Decoder for Mp3CoreDecoder {
         if self.eof {
             return Err(Error::other("oxideav-mp3: cannot send_packet after flush"));
         }
-        if let Some(frame) = self.decode_packet(packet)? {
-            // Update the cached output params from this frame's header.
-            if let Ok(hdr) = parse_header(&packet.data[..4]) {
-                self.refresh_output_params(&hdr);
-            }
-            self.pending_frames.push_back(frame);
+        // A header that does not parse (or a short packet) is
+        // reported by `decode_packet` below.
+        let hdr = packet.data.get(..4).and_then(|h| parse_header(h).ok());
+        let decoded = self.decode_packet(packet)?;
+        // `decode_packet` parsed the header successfully.
+        let Some(hdr) = hdr else {
+            return Ok(());
+        };
+        let shape = AudioShape::of(&hdr);
+        // Update the cached output params from this frame's header.
+        self.refresh_output_params(&hdr);
+        if self.shown.is_none() && self.announced.is_none() {
+            self.announced = Some(shape);
+        }
+        if let Some(frame) = decoded {
+            self.pending_frames.push_back((frame, shape));
         }
         Ok(())
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some(audio) = self.pending_frames.pop_front() {
+        if let Some(&(_, shape)) = self.pending_frames.front()
+            && self.shown.is_some_and(|prev| prev != shape)
+        {
+            // The first frame of a new shape: announce it first. The
+            // description and the generation move now, the frame
+            // itself comes with the next call (when `shown` already
+            // equals its shape, so there is exactly one event). Every
+            // frame queued ahead of it — the old shape's — has been
+            // returned already. The first frame ever only resolves the
+            // description: no event, no bump.
+            self.generation = self.generation.wrapping_add(1);
+            self.shown = Some(shape);
+            self.announced = None;
+            let params = self
+                .output_params()
+                .expect("described once a frame was returned");
+            return Ok(Frame::StreamParams(Box::new(params)));
+        }
+        if let Some((audio, shape)) = self.pending_frames.pop_front() {
+            self.shown = Some(shape);
+            self.announced = None;
             return Ok(Frame::Audio(audio));
         }
         if self.eof {
@@ -513,6 +619,9 @@ impl Decoder for Mp3CoreDecoder {
         self.synth_state = [SynthState::new(), SynthState::new()];
         self.pending_frames.clear();
         self.eof = false;
+        // `shown` stays: the description keeps answering for the frame
+        // last returned until the first frame after the seek, which is
+        // announced by a `StreamParams` event if its shape differs.
         Ok(())
     }
 
@@ -525,6 +634,27 @@ impl Decoder for Mp3CoreDecoder {
             sample_rate: self.output.sample_rate?,
             channels: self.output.channels?,
         })
+    }
+
+    /// The decoded PCM's shape: sample rate and channel count / layout
+    /// from the frame headers, planar `F32P` (one
+    /// plane per channel). After a frame was returned, that frame's;
+    /// before, the first parsed frame header's (no configuration
+    /// record precedes an MPEG audio stream). `None` until a header
+    /// was parsed — the construction-time hints are not facts.
+    fn output_params(&self) -> Option<CodecParameters> {
+        let shape = self.shown.or(self.announced)?;
+        let layout = shape.layout;
+        let mut p = CodecParameters::audio(self.codec_id.clone());
+        p.sample_rate = Some(shape.sample_rate);
+        p.channels = Some(layout.channel_count());
+        p.channel_layout = Some(layout);
+        p.sample_format = Some(SampleFormat::F32P);
+        Some(p)
+    }
+
+    fn output_params_generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -727,6 +857,17 @@ mod tests {
         assert_eq!(dec.codec_id().as_str(), "mp3");
     }
 
+    /// §2.4.2.3 `mode` → the layout the decoded planes carry.
+    #[test]
+    fn channel_mode_layouts() {
+        use crate::frame::ChannelMode;
+        let shape = layout_of_mode;
+        assert_eq!(shape(ChannelMode::SingleChannel), ChannelLayout::Mono);
+        assert_eq!(shape(ChannelMode::Stereo), ChannelLayout::Stereo);
+        assert_eq!(shape(ChannelMode::JointStereo), ChannelLayout::Stereo);
+        assert_eq!(shape(ChannelMode::DualChannel), ChannelLayout::DiscreteN(2));
+    }
+
     #[test]
     fn register_codecs_installs_both_factories() {
         let mut reg = CodecRegistry::new();
@@ -765,10 +906,8 @@ mod tests {
                     Ok(Frame::Audio(a)) => {
                         // Mono frame: data[0] is the interleaved S16
                         // byte run (interleaved == planar for mono).
-                        for chunk in a.data[0].chunks_exact(4) {
-                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ])));
+                        for chunk in a.data[0].as_chunks::<4>().0 {
+                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                         }
                     }
                     Ok(other) => panic!("non-audio frame: {other:?}"),
@@ -784,10 +923,8 @@ mod tests {
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
-                    for chunk in a.data[0].chunks_exact(4) {
-                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                            chunk[0], chunk[1], chunk[2], chunk[3],
-                        ])));
+                    for chunk in a.data[0].as_chunks::<4>().0 {
+                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                     }
                 }
                 Ok(other) => panic!("non-audio frame on flush: {other:?}"),
@@ -871,10 +1008,8 @@ mod tests {
             loop {
                 match dec.receive_frame() {
                     Ok(Frame::Audio(a)) => {
-                        for chunk in a.data[0].chunks_exact(4) {
-                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ])));
+                        for chunk in a.data[0].as_chunks::<4>().0 {
+                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                         }
                     }
                     Ok(other) => panic!("non-audio frame: {other:?}"),
@@ -969,17 +1104,13 @@ mod tests {
             dec.send_packet(pkt).expect("send_packet (reset)");
             dec2.send_packet(pkt).expect("send_packet (fresh)");
             while let Ok(Frame::Audio(af)) = dec.receive_frame() {
-                for chunk in af.data[0].chunks_exact(4) {
-                    a.push(pcm_f32_to_i16(f32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ])));
+                for chunk in af.data[0].as_chunks::<4>().0 {
+                    a.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                 }
             }
             while let Ok(Frame::Audio(af)) = dec2.receive_frame() {
-                for chunk in af.data[0].chunks_exact(4) {
-                    b.push(pcm_f32_to_i16(f32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ])));
+                for chunk in af.data[0].as_chunks::<4>().0 {
+                    b.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                 }
             }
         }
@@ -1060,10 +1191,8 @@ mod tests {
             loop {
                 match dec.receive_frame() {
                     Ok(Frame::Audio(a)) => {
-                        for chunk in a.data[0].chunks_exact(4) {
-                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ])));
+                        for chunk in a.data[0].as_chunks::<4>().0 {
+                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                         }
                     }
                     Ok(other) => panic!("non-audio frame: {other:?}"),
@@ -1076,10 +1205,8 @@ mod tests {
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
-                    for chunk in a.data[0].chunks_exact(4) {
-                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                            chunk[0], chunk[1], chunk[2], chunk[3],
-                        ])));
+                    for chunk in a.data[0].as_chunks::<4>().0 {
+                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                     }
                 }
                 Ok(other) => panic!("non-audio frame on flush: {other:?}"),
@@ -1147,10 +1274,8 @@ mod tests {
             loop {
                 match dec.receive_frame() {
                     Ok(Frame::Audio(a)) => {
-                        for chunk in a.data[0].chunks_exact(4) {
-                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3],
-                            ])));
+                        for chunk in a.data[0].as_chunks::<4>().0 {
+                            trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                         }
                     }
                     Ok(other) => panic!("non-audio frame: {other:?}"),
@@ -1163,10 +1288,8 @@ mod tests {
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
-                    for chunk in a.data[0].chunks_exact(4) {
-                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes([
-                            chunk[0], chunk[1], chunk[2], chunk[3],
-                        ])));
+                    for chunk in a.data[0].as_chunks::<4>().0 {
+                        trait_out.push(pcm_f32_to_i16(f32::from_le_bytes(*chunk)));
                     }
                 }
                 Ok(other) => panic!("non-audio frame on flush: {other:?}"),

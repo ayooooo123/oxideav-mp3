@@ -71,11 +71,20 @@ impl Gapless {
 /// the end padding; it is stored in `frames` (else left 0) whether or not
 /// the encoder is trusted, for [`itunes`]. `after_header` is the file
 /// length from the end of the first frame's header.
-pub(super) fn info_tag(frame: &[u8], header: &Mp3FrameHeader, after_header: u64, frames: &mut u32) -> Option<Gapless> {
+pub(super) fn info_tag(
+    frame: &[u8],
+    header: &Mp3FrameHeader,
+    after_header: u64,
+    frames: &mut u32,
+) -> Option<Gapless> {
     if header.layer != Layer::LayerIII {
         return None;
     }
-    let be32 = |at: usize| frame.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let be32 = |at: usize| {
+        frame
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
     let lsf = header.version != MpegVersion::Mpeg1;
     let mono = header.channel_count() == 1;
     let mut at = 4 + match (lsf, mono) {
@@ -131,7 +140,11 @@ pub(super) fn info_tag(frame: &[u8], header: &Mp3FrameHeader, after_header: u64,
 /// when the priming is at most 16384, there are samples, and, when the
 /// info frame counts `frames`, the three add up to what those decode to.
 /// Unlike the LAME delay, the priming covers the decoder's delay.
-pub(super) fn itunes(smpb: Option<(i64, i64, i64)>, header: &Mp3FrameHeader, frames: u32) -> Option<Gapless> {
+pub(super) fn itunes(
+    smpb: Option<(i64, i64, i64)>,
+    header: &Mp3FrameHeader,
+    frames: u32,
+) -> Option<Gapless> {
     let (priming, remainder, samples) = smpb?;
     let samples_per_frame = i64::from(header.samples_per_frame());
     if header.layer != Layer::LayerIII

@@ -25,7 +25,9 @@ fn open(frames: &[(u8, u8)]) -> Mp3Demuxer {
 }
 
 fn tags(d: &mut Mp3Demuxer) -> Vec<(i64, u8)> {
-    std::iter::from_fn(|| d.next_packet().ok()).map(|p| (p.pts.unwrap(), p.data[47])).collect()
+    std::iter::from_fn(|| d.next_packet().ok())
+        .map(|p| (p.pts.unwrap(), p.data[47]))
+        .collect()
 }
 
 #[test]
