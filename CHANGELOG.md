@@ -6,7 +6,140 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/OxideAV/oxideav-mp3/compare/v0.1.3...v0.1.4) - 2026-11-21
+
+### Added
+
+- *(encoder)* lift the 8 kHz mixed-block emit refusal — window split grounded in the staged text chain
+- duration_micros reports the playable (gapless-trimmed) duration
+- demux fuzz target; fix free-format sub-header-length panic; README/CHANGELOG refresh
+
 ### Fixed
+
+- render foreign 8 kHz mixed-block lines 36..72 (band-relative coding split); harden mixed region tables
+- mixed bursts flag flanking Start/End granules; LSF auto-mixed demotes to pure-short
+- mixed-block alias butterfly, Start/End region defaults, 8 kHz mixed refusal
+- MPEG-2.5 deployed band tables, band-relative short region 0, short band-12 coding
+
+### Other
+
+- announce Layer I / II streams as mp1 / mp2; a layer change ends the stream
+- what the black-box matrix verifies, measured speed and encoder quality, what is not supported
+- the rate loop spends the frame (region bit cost counted over the region only)
+- 3.8x faster, byte-identical output
+- Xing byte count and seek table count from the information frame; registry-path matrix
+- ours-to-foreign matrix + tail flush, 12-bit part2_3 cap, gapless info frame, intensity top band
+- black-box matrix (foreign streams) + the three defects it found
+- clippy 1.100: iterate scalefactor / granule tables instead of indexing by loop counter
+- API hygiene: #[non_exhaustive] on public errors, growable enums and records
+- recover from cut splices; Layer II segments in the splice suite
+- keep every frame across mid-stream header changes
+- registry decoder: Frame::StreamParams on mid-stream shape changes
+- registry decoder: output_params + output_params_generation (stream-level output description)
+- edition 2024, MSRV 1.95
+- raw MPEG-audio muxer (.mp3 output) + declared encoder input shape
+- state the black-box-decode posture without a denial clause
+- *(README)* 8 kHz mixed emit closure + r405 corrigendum refresh in the MPEG-2.5 decode section
+- *(sweep)* grow the validator matrix 35 -> 39 — steady MPEG-2.5 mixed graduates in
+- add the scheduled nightly Fuzz workflow shim
+- extend coverage to the full codec surface (r432 depth round)
+- *(api)* mark internal pipeline plumbing #[doc(hidden)]
+- *(README)* note the r409 output-invariant performance work
+- *(BENCHMARKS)* record the r409 optimization round -- per-stage and whole-stream before/after
+- *(requantize)* hoist the per-band term; precompute the mag^(4/3) power law
+- *(analysis,mdct)* precomputed kernel tables + interchanged vectorizable loops
+- *(imdct)* k-outer vectorizable long/short transforms via transposed tables
+- *(synth)* vectorizable matrixing/window sums + ring-buffer shift register
+- *(huffman)* single-pass multi-codebook region costing for the encoder chooser
+- *(inner_loop)* skip provably-uncodable gains in the budget scan via per-band probes
+- *(quantize)* hoist the per-band gain factor out of the per-line loop
+- drop redundant references in outer-loop assert message args
+- corpus-wide differential decode sweep vs black-box reference PCM
+
+### Fixed
+
+- **Layer I / Layer II files are announced as `mp1` / `mp2`.** The
+  elementary-stream demuxer claims `.mp3` / `.mp2` / `.mp1` but
+  labelled every stream codec `mp3` with the 0x0055 tag, so a Layer II
+  file went to the Layer III decoder and produced no audio. The codec
+  id and tag now follow the layer of the stream's audio frames
+  (`mp1` / `mp2` with tag 0x0050, `mp3` with 0x0055), for MPEG-1,
+  MPEG-2 LSF and MPEG-2.5 headers. The probe recognises Layer I / II
+  headers (it scored them 0); a Layer I / II header must be followed
+  by a matching one when the probe buffer reaches the next frame.
+- **A layer change mid-file ends the stream** instead of emitting the
+  other layer's frames under the first layer's codec id: packets,
+  frame count, duration and seeking stop at the first frame of another
+  layer, and `Mp3Demuxer::layer_change_offset()` reports its position.
+  `audio_end_offset()` is that position when there is one, and
+  `framing_switch_count()` no longer counts layer changes.
+
+- **Information frame in a CRC-protected stream.** A protected stream
+  keeps the "Xing" / "Info" magic at the offset tabulated from the
+  frame start (36 / 21 / 13 by version and channel mode); the demuxer
+  looked two bytes later, took the information frame for audio and
+  decoded one frame too many (every later sample 1152 / 576 samples
+  late, no gapless figures). Both positions are recognised now.
+- **Free-format Layer III above 320 kbit/s (160 kbit/s at the lower
+  sampling frequencies) opens.** The frame-length measurement stopped
+  at the bitrate a decoder is required to support, so such files
+  failed with "no MPEG audio frame sync". Layer III is measured up to
+  640 / 320 kbit/s.
+- **A frame whose bit-reservoir data is missing is rendered as
+  silence instead of being dropped** (first frames after a cut head, a
+  seek or a damaged splice). The frame keeps its place on the
+  timeline, so later samples stay aligned with the container
+  timestamps.
+
+- **The rate loop spends the frame.** The bit cost of a big-values
+  region was computed as `cost(0..end) - cost(0..start)` under that
+  region's table, which has no value whenever an earlier region holds
+  a magnitude the table cannot code; the loop read that as "over
+  budget" and raised the gain until the whole spectrum fitted the
+  smallest table in use. On dense spectra the encoder wrote a fifth
+  of its bits, and its output did not improve with the bitrate. Same
+  clips, 128 kbit/s joint stereo, segmental critical-band SNR
+  (`examples/band_snr.rs`): harmonic-rich tones 3.7 -> 12.3 dB (a
+  black-box encoder: 11.5), speech 7.1 -> 18.9 dB (21.6), noise
+  bursts 11.6 -> 12.9 dB (16.2).
+- **The encoder no longer loses the end of the input.** A sample
+  entering the encoder leaves a decoder 1057 samples later, and the
+  stream stopped at the first frame boundary after the last input
+  sample, so up to a frame of audio at the end was never decodable.
+  `finish` now flushes the delay (`END_TO_END_DELAY`).
+- **`part2_3_length` overflow.** Where one granule-channel has more
+  than 4095 bits to spend (8 kHz mono at 64 kbit/s) the quantizer
+  spent past the 12-bit field and the written length wrapped; other
+  decoders rendered those streams as silence or noise. The budget is
+  capped at 4095.
+- **Gapless figures were never read from real files.** The extension
+  with the encoder delay / padding starts right after the Xing
+  quality field (`$9C` in the MPEG-1 stereo layout, 120 bytes after
+  the magic), not two bytes earlier, and follows whichever Xing
+  fields are present. `encoder_delay_samples`, `zero_padding_samples`
+  and `trimmed_duration_samples` now give the encoder's input length
+  on every tagged cell of the matrix (they silently returned "no
+  tag" on streams of the tag's originating encoder before). Encoder
+  strings of other writers are accepted.
+- **Intensity stereo, the band above the last scalefactor.** The
+  lines above long band 20 (short band 11) carry no position; they
+  were left left-only, which two black-box decoders contradict on
+  MPEG-1 long blocks (thousands of LSB on wide-band material). They
+  now take the last transmitted position, and a right channel that
+  reaches into that band ends the intensity region. The encoder
+  couples those lines in short and mixed granules too and always
+  couples at least the last short band of an intensity frame.
+- **Intensity stereo at the lower sampling frequencies: illegal
+  position.** The "not intensity coded" marker is the largest value
+  of the band's `slen` bits (ISO/IEC 13818-3 §2.4.3.2), not a
+  constant 7; bands with `slen == 0` have position zero.
+
+- **Xing / Info byte count and seek table count from the start of
+  the information frame** (the stream size, as the tag's staged
+  description and its originating encoder have it), in the muxer and
+  in `Mp3Encoder::enable_xing_info`; they described the audio after
+  it. A black-box reader reported "invalid concatenated file" on the
+  shorter figure.
 
 - **The demuxer keeps every frame across a mid-stream header change.**
   A sampling-frequency switch (e.g. a 44.1 kHz file concatenated with a
@@ -23,21 +156,63 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   same way. The free-format length measurement is bounded
   by the §2.4.2.3 free-format bitrate ceilings and re-runs at a switch.
 
-- **Frames FFmpeg decodes that were dropped** (follows FFmpeg 2da55bf
-  `mpegaudiodec_template.c`, LGPL): a frame cut short by the end of the
-  stream decodes over zeros (`decode_frame`); a frame whose
-  `main_data_begin` reaches back past the bytes buffered (a stream started
-  or resumed inside a bit reservoir) decodes with the granules whose data
-  was never seen zeroed and their scalefactors kept from the last granule
-  0 (`mp_decode_layer3`). `compl.bit` gave one frame too few and
-  `sin1k0db.bit` three.
-- **Intensity stereo as FFmpeg's `compute_stereo`**: the top long band
-  (21) and short band (12) are processed with the position of the band
-  below and count toward the intensity bound, and a mixed block's long
-  part is intensity-coded only when every short window of the right
-  channel is zero. `he_mode.bit`'s mixed-block MS+IS frames went from
-  18 dB to FFmpeg's output; the encoder couples short band 12 too, so its
-  intensity streams decode as intended under these rules.
+### Added
+
+- `Mp3Demuxer::layer()`, `Mp3Demuxer::layer_change_offset()`,
+  `codec_id_for_layer()`, `wave_format_for_layer()`,
+  `CODEC_ID_LAYER1_STR`, `CODEC_ID_LAYER2_STR`, `WAVE_FORMAT_MPEG`.
+- `tests/layer_labels.rs`: 36 Layer II + 6 Layer III files from
+  black-box encoders, codec / frame count / duration against a
+  black-box reader (runtime-skipped without the tools).
+
+- **Gapless information frame from the encoder**:
+  `Mp3Encoder::enable_info_frame` leads the stream with an Info /
+  Xing frame carrying frame count, byte count, seek table and the
+  gapless extension (delay 528, exact padding, both checksums), so
+  readers recover exactly the pushed samples.
+- `tests/blackbox_matrix.rs`, direction ours -> foreign: 960
+  encoder configurations (every sampling frequency x full ladder x
+  mono / stereo / dual / MS / adaptive joint; CRC, forced short /
+  mixed, block switching, scfsi, presets, VBR, intensity variants),
+  each decoded by two black-box decoders: no complaint on stderr,
+  gapless length exact, every sample within 2 LSB of this crate's own
+  decode, and the decode in place against the input.
+- `tests/blackbox_matrix.rs`, registry path: `make_encoder` packets
+  through the `.mp3` muxer at every sampling frequency, mono and
+  stereo, accepted without complaint and sample-equal on both
+  black-box decoders.
+- `examples/wav_to_mp3.rs` — file encode with a speed readout.
+- `tests/blackbox_matrix.rs` — live black-box matrix, foreign streams
+  into this decoder: 970 cells from a black-box encoder (every
+  sampling frequency x full bitrate ladder x joint / stereo / forced
+  MS / dual channel / mono, free format, VBR and ABR, CRC, reservoir
+  off, header-bit and tag variants, tiny inputs, a long stream,
+  truncated / junk-prefixed / concatenated files), each decoded here
+  and by two black-box decoders and compared against their float
+  output (every sample within 2 LSB, RMS <= 0.41 LSB). Skips when the
+  tools are not installed.
+- `examples/mp3_to_pcm.rs` — file decode to raw PCM with a speed
+  readout.
+
+
+### Performance
+
+- **Encode 3.8x faster, output byte-identical.** 60 s of 44.1 kHz
+  stereo, one thread, CPU time: 128 kbit/s joint 5.21 s -> 1.38 s
+  (11.5x -> 43x realtime), 320 kbit/s 4.77 s -> 1.41 s (12.6x -> 43x).
+  The gain search starts at the first gain a lower bound on the
+  Huffman bit count allows (binary search on sorted step-normalised
+  magnitudes) instead of scanning up from a magnitude-only bound;
+  each trial quantizes with one multiply per line from a cached 3/4
+  power (falling back to the quantizer proper near a rounding
+  boundary); the 3/4 power itself is two square roots with the same
+  fallback; codebook costing is a branch-free 32-lane add and its
+  totals are reused instead of re-walking the regions; and
+  `push_samples` no longer moves the whole pending buffer once per
+  frame (quadratic in the size of one push).
+- `examples/band_snr.rs` — segmental critical-band SNR of a decode
+  against its original (the objective figure the README quality
+  table uses).
 
 ### Changed
 

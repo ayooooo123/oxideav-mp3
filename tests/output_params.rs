@@ -8,8 +8,8 @@
 //! Fixtures come from black-box ffmpeg / libmp3lame
 //! (`tests/fixtures/output_params/gen.sh`, which also prints the
 //! `ffprobe -show_streams` values pinned below). ffprobe's `sample_fmt`
-//! is ffmpeg's own decoder's; this decoder emits planar `F32P` (one
-//! little-endian `f32` plane per channel), checked against the frames.
+//! is ffmpeg's own decoder's; this decoder emits planar `S16P` (one
+//! little-endian `i16` plane per channel), checked against the frames.
 
 use oxideav_core::{
     ChannelLayout, CodecId, CodecParameters, Decoder, Error, Frame, Packet, SampleFormat, TimeBase,
@@ -81,7 +81,7 @@ fn decode_into(dec: &mut dyn Decoder, pkts: &[Vec<u8>], out: &mut Vec<(u64, Code
                     let ch = p.channels.unwrap() as usize;
                     assert_eq!(af.data.len(), ch, "one plane per channel");
                     for plane in &af.data {
-                        assert_eq!(plane.len(), af.samples as usize * 4, "F32 plane");
+                        assert_eq!(plane.len(), af.samples as usize * 2, "S16 plane");
                     }
                     if out.is_empty() {
                         assert_eq!(format!("{before:?}"), format!("{p:?}"));
@@ -117,7 +117,7 @@ fn every_mpeg_version_and_mode_matches_ffprobe() {
         assert_eq!(early.sample_rate, Some(rate), "{name}");
         assert_eq!(early.channels, Some(channels), "{name}");
         assert_eq!(early.channel_layout, Some(layout_of(channels)), "{name}");
-        assert_eq!(early.sample_format, Some(SampleFormat::F32P), "{name}");
+        assert_eq!(early.sample_format, Some(SampleFormat::S16P), "{name}");
 
         let mut dec = decoder();
         let seen = decode_all(dec.as_mut(), &pkts);
@@ -130,7 +130,7 @@ fn every_mpeg_version_and_mode_matches_ffprobe() {
                     Some(rate),
                     Some(channels),
                     Some(layout_of(channels)),
-                    Some(SampleFormat::F32P)
+                    Some(SampleFormat::S16P)
                 ),
                 "{name}"
             );

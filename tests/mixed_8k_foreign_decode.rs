@@ -72,8 +72,9 @@ fn own_decode(bytes: &[u8], sample_rate: u32) -> Vec<f32> {
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
-                    for chunk in a.data[0].as_chunks::<4>().0 {
-                        out.push(f32::from_le_bytes(*chunk));
+                    for chunk in a.data[0].as_chunks::<2>().0 {
+                        let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                        out.push(f32::from(v) / 32768.0);
                     }
                 }
                 Ok(other) => panic!("non-audio frame: {other:?}"),

@@ -170,13 +170,13 @@ fn registry_decoder_emits_audio_frames_with_monotonic_pts() {
         assert_eq!(
             a.data.len(),
             1,
-            "mono F32P frame should have exactly 1 plane",
+            "mono S16 frame should have exactly 1 plane",
         );
-        // Planar f32 mono → 4 bytes per sample.
+        // Interleaved/planar S16 mono → 2 bytes per sample.
         assert_eq!(
             a.data[0].len(),
-            (a.samples as usize) * 4,
-            "F32P plane length mismatch",
+            (a.samples as usize) * 2,
+            "S16 plane length mismatch",
         );
         let pts = a.pts.expect("PTS stamped from inbound packet");
         assert!(pts > prev_pts, "PTS not monotonic ({prev_pts} >= {pts})");
@@ -206,10 +206,8 @@ fn registry_decoder_byte_exact_against_direct_chain() {
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
-                    for chunk in a.data[0].as_chunks::<4>().0 {
-                        trait_out.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                            *chunk,
-                        )));
+                    for chunk in a.data[0].as_chunks::<2>().0 {
+                        trait_out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                     }
                 }
                 Ok(other) => panic!("non-audio frame: {other:?}"),

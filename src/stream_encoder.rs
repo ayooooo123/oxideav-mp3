@@ -414,6 +414,11 @@ pub struct Mp3Encoder {
     /// pre-counting samples) can supply them in the spec and the
     /// writer will use them verbatim.
     xing_template: Option<crate::xing_info::XingTagSpec>,
+    /// Write the gapless information frame at [`Mp3Encoder::finish`]
+    /// ([`Mp3Encoder::enable_info_frame`]).
+    info_frame: bool,
+    /// PCM samples per channel accepted by `push_samples` so far.
+    samples_in: u64,
 
     /// When `Some`, [`Mp3Encoder::finish`] picks a per-frame
     /// `bitrate_index` from the §2.4.2.3 ladder rather than emitting
@@ -920,6 +925,22 @@ struct PendingFrame {
     main_data: Vec<u8>,
 }
 
+/// Samples between an input sample entering the encoder and the same
+/// sample leaving a decoder: one granule of MDCT overlap (576), minus
+/// the 48 samples by which the analysis window leads its hop, plus
+/// the 529 samples a decoder's hybrid synthesis lags (the analysis /
+/// synthesis polyphase pair and the IMDCT overlap). Measured on the
+/// encoder's own output with two black-box decoders: 1057 at every
+/// sampling frequency.
+pub const END_TO_END_DELAY: usize = 1057;
+
+/// The decoder's share of [`END_TO_END_DELAY`]; gapless readers add
+/// it to the delay a stream declares (`lame-xing-info-tag.md` §5).
+const DECODER_DELAY: usize = 529;
+
+/// Largest value of the 12-bit `part2_3_length` field (§2.4.1.7).
+const MAX_PART2_3_BITS: usize = 4095;
+
 impl Mp3Encoder {
     /// Build a new encoder for the given sample rate + bitrate.
     ///
@@ -994,6 +1015,8 @@ impl Mp3Encoder {
             outer_loop_threshold: None,
             per_band_xmin: None,
             xing_template: None,
+            info_frame: false,
+            samples_in: 0,
             vbr: None,
             crc_enabled: false,
             ms_stereo: false,
@@ -1940,11 +1963,11 @@ impl Mp3Encoder {
     /// would otherwise extend the decoder-derived zero-part downward).
     ///
     /// The spectrum above the last long band boundary (Table B.8
-    /// `scalefac_l` covers 21 bands; the top lines up to 576 belong to
-    /// no band) carries no scalefactor and therefore no position; those
-    /// lines are coupled into the left channel the same way and decode
-    /// as left-only — the §2.4.3.4.9.3 layout simply has no is_pos slot
-    /// for them.
+    /// `scalefac_l` covers 21 bands; the top lines up to 576 form a
+    /// 22nd band) carries no scalefactor and therefore no position of
+    /// its own; those lines are coupled into the left channel the same
+    /// way and decode with the position of band 20 (see
+    /// [`crate::stereo`], "The band above the last scalefactor").
     ///
     /// On an **LSF** (MPEG-2 / MPEG-2.5) rate the same coupling geometry
     /// applies, but the right channel is written in the ISO/IEC 13818-3
@@ -2298,6 +2321,34 @@ impl Mp3Encoder {
         Ok(())
     }
 
+    /// Lead the stream with a gapless information frame.
+    ///
+    /// [`Mp3Encoder::finish`] then writes, in front of the audio, one
+    /// silent Layer III frame carrying the Xing / Info fields (`Info`
+    /// for a constant-bitrate stream, `Xing` for VBR): audio frame
+    /// count, audio byte count, a 100-entry seek table, and the
+    /// gapless extension with the encoder delay and the end padding
+    /// (`lame-xing-info-tag.md` §4 / §5), so a reader recovers exactly
+    /// the samples that were pushed:
+    ///
+    /// ```text
+    /// frames x samples_per_frame - delay - padding == samples pushed
+    /// ```
+    ///
+    /// The frame is as long as an audio frame of the stream when the
+    /// fields fit, otherwise the smallest bitrate of the ladder whose
+    /// frame holds them. It takes precedence over a template given to
+    /// [`Mp3Encoder::enable_xing_info`].
+    pub fn enable_info_frame(&mut self) {
+        self.info_frame = true;
+    }
+
+    /// `true` once [`Mp3Encoder::enable_info_frame`] was called.
+    #[must_use]
+    pub fn info_frame_enabled(&self) -> bool {
+        self.info_frame
+    }
+
     /// Enable Xing / Info VBR information-frame emission.
     ///
     /// When set, [`Mp3Encoder::finish`] prepends a Xing / Info carrier
@@ -2317,8 +2368,8 @@ impl Mp3Encoder {
     ///   [`crate::xing_info::flag_bit::BYTES`]) is set **and** the
     ///   template's field is `None`, [`Mp3Encoder::finish`] computes
     ///   the field at flush time (frame count = number of audio frames
-    ///   following the carrier; byte count = total bytes of audio
-    ///   following the carrier).
+    ///   following the carrier; byte count = the whole stream, carrier
+    ///   frame included).
     /// * If the field is already `Some(_)` in the template, the
     ///   provided value is written verbatim.
     /// * If the flag bit is clear, the field is omitted regardless of
@@ -2833,6 +2884,7 @@ impl Mp3Encoder {
             let ch = i % nch;
             self.pending_pcm[ch].push(f32::from(s) * SCALE);
         }
+        self.samples_in += (samples.len() / nch) as u64;
 
         // Auto block-type needs one granule of PCM lookahead beyond
         // the frame it's currently encoding so the §C.1.5.2
@@ -2851,27 +2903,35 @@ impl Mp3Encoder {
         // holds at least one full granule-frame worth of samples
         // PLUS the auto-block-type lookahead (zero when auto is off).
         let frame_samples = self.samples_per_frame();
+        // Frames are cut at a moving offset and the consumed samples
+        // are dropped once at the end: removing each frame from the
+        // front of the buffer as it is cut moves everything behind it,
+        // which is quadratic in the size of one push.
+        let mut consumed = 0usize;
+        let mut result = Ok(());
         while self
             .pending_pcm
             .iter()
-            .all(|buf| buf.len() >= frame_samples + lookahead_pad)
+            .all(|buf| buf.len() - consumed >= frame_samples + lookahead_pad)
         {
             let mut per_ch_frame_pcm: Vec<Vec<f32>> = Vec::with_capacity(nch);
             let mut per_ch_lookahead: Vec<Vec<f32>> = Vec::with_capacity(nch);
-            for buf in self.pending_pcm.iter_mut() {
-                let mut take = vec![0.0f32; frame_samples];
-                take.copy_from_slice(&buf[..frame_samples]);
-                let mut peek = vec![0.0f32; lookahead_pad];
-                if lookahead_pad > 0 {
-                    peek.copy_from_slice(&buf[frame_samples..frame_samples + lookahead_pad]);
-                }
-                buf.drain(..frame_samples);
-                per_ch_frame_pcm.push(take);
-                per_ch_lookahead.push(peek);
+            for buf in self.pending_pcm.iter() {
+                let frame = &buf[consumed..consumed + frame_samples];
+                let peek = &buf[consumed + frame_samples..consumed + frame_samples + lookahead_pad];
+                per_ch_frame_pcm.push(frame.to_vec());
+                per_ch_lookahead.push(peek.to_vec());
             }
-            self.assemble_frame_with_lookahead(&per_ch_frame_pcm, &per_ch_lookahead)?;
+            consumed += frame_samples;
+            result = self.assemble_frame_with_lookahead(&per_ch_frame_pcm, &per_ch_lookahead);
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        for buf in self.pending_pcm.iter_mut() {
+            buf.drain(..consumed);
+        }
+        result
     }
 
     /// Flush any remaining buffered PCM (zero-padded to a frame
@@ -2900,6 +2960,22 @@ impl Mp3Encoder {
         // tail-flush must reconstruct it for either.
         let auto_on = self.auto_block_type.is_some() || self.model2_block_type.is_some();
         let frame_samples = self.samples_per_frame();
+        // Flush the codec delay. Input sample `n` comes out of a
+        // decoder at position `n + END_TO_END_DELAY`, so the stream
+        // must run at least that many samples past the last input
+        // sample or the end of the signal is never decodable (it sits
+        // in the overlap half of an MDCT block that is not sent). Zero
+        // samples are appended up to the first frame boundary at or
+        // after `samples_in + END_TO_END_DELAY`.
+        if self.samples_in > 0 {
+            let needed = self.samples_in + END_TO_END_DELAY as u64;
+            let total = needed.div_ceil(frame_samples as u64) * frame_samples as u64;
+            let emitted = self.frames.len() as u64 * frame_samples as u64;
+            for buf in self.pending_pcm.iter_mut() {
+                let have = emitted + buf.len() as u64;
+                buf.resize(buf.len() + total.saturating_sub(have) as usize, 0.0);
+            }
+        }
         loop {
             let any_pending = self.pending_pcm.iter().any(|b| !b.is_empty());
             if !any_pending {
@@ -2960,10 +3036,18 @@ impl Mp3Encoder {
         let denom = self.granules_per_frame().saturating_mul(self.nch).max(1);
         // Hold back a small margin (16 bits) per granule-channel for
         // the assembler's last partial-byte pad and any rounding.
+        //
+        // `part2_3_length` is a 12-bit field (§2.4.1.7): one
+        // granule-channel can never carry more than 4095 bits, however
+        // large the slot is. Without the cap a large slot (8 kHz mono
+        // at 64 kbit/s is 4608 bits for its single granule-channel;
+        // free-format-sized frames likewise) let the quantizer spend
+        // past 4095 and the written length wrapped modulo 4096.
         slot_bytes
             .saturating_mul(8)
             .saturating_div(denom)
             .saturating_sub(16)
+            .min(MAX_PART2_3_BITS)
     }
 
     /// Internal: turn `per_ch_frame_pcm[ch][0..1152]` (deinterleaved,
@@ -4084,7 +4168,12 @@ impl Mp3Encoder {
                     let start_line = long_starts[start_sfb];
                     let mapped = (0..12)
                         .find(|&sfb| short_starts[sfb] >= start_line)
-                        .unwrap_or(12);
+                        // A start above every short band boundary still
+                        // couples the last band: a short granule of an
+                        // intensity frame never keeps a right channel
+                        // that reaches the top (see the top-band note
+                        // in `crate::stereo`).
+                        .unwrap_or(11);
                     let short_start = mapped.max(MIXED_FIRST_SHORT_SFB);
                     short_intensity_start_per_gr[gr] = short_start;
                     // A mixed granule couples whenever either region has
@@ -4119,6 +4208,21 @@ impl Mp3Encoder {
                             }
                         }
                     }
+                    // The lines above the last short band boundary
+                    // (`3·short_starts[12]..576`) have no scalefactor.
+                    // They are coupled as well: a non-zero right
+                    // channel there would end its zero part above
+                    // every coupled band, and a decoder that derives
+                    // the per-window bound over the whole window would
+                    // then decode none of them as intensity. They
+                    // decode with the position of band 11 of their
+                    // window.
+                    if short_start < 12 {
+                        for i in 3 * short_starts[12]..NUM_LINES {
+                            left[i] += right[i];
+                            right[i] = 0.0;
+                        }
+                    }
                     continue;
                 }
                 if short_intensity_gr[gr] {
@@ -4134,7 +4238,12 @@ impl Mp3Encoder {
                     let start_line = long_starts[start_sfb];
                     let short_start = (0..12)
                         .find(|&sfb| short_starts[sfb] >= start_line)
-                        .unwrap_or(12);
+                        // A start above every short band boundary still
+                        // couples the last band: a short granule of an
+                        // intensity frame never keeps a right channel
+                        // that reaches the top (see the top-band note
+                        // in `crate::stereo`).
+                        .unwrap_or(11);
                     // A short granule always couples (it shares the short
                     // geometry); the per-window zero-part below the bound
                     // is what makes the decoder's per-window bound
@@ -4179,13 +4288,15 @@ impl Mp3Encoder {
                             }
                         }
                     }
-                    // Band 12, the top of each window, has no
-                    // scalefactor: a decoder (FFmpeg's compute_stereo)
-                    // codes it with band 11's position, and its
-                    // right-channel lines count toward each window's
-                    // bound. Couple it too, so the right channel's zero
-                    // part reaches the top of every window and the
-                    // bound lands at `short_start`.
+                    // The lines above the last short band boundary
+                    // (`3·short_starts[12]..576`) have no scalefactor.
+                    // They are coupled as well: a non-zero right
+                    // channel there would end its zero part above
+                    // every coupled band, and a decoder that derives
+                    // the per-window bound over the whole window would
+                    // then decode none of them as intensity. They
+                    // decode with the position of band 11 of their
+                    // window.
                     if short_start < 12 {
                         for i in 3 * short_starts[12]..NUM_LINES {
                             left[i] += right[i];
@@ -4238,9 +4349,7 @@ impl Mp3Encoder {
                 // so there is no position to transmit — couple the
                 // magnitude into the left channel anyway so the
                 // right channel's zero-part reaches the Nyquist
-                // rate (§2.4.3.4.9.1); a decoder (FFmpeg's
-                // compute_stereo) codes these lines with band 20's
-                // position.
+                // rate (§2.4.3.4.9.1); the lines decode left-only.
                 //
                 // Skip the top region when the adaptive chooser
                 // coupled nothing (`eff_start == 21`): zeroing only
@@ -5241,7 +5350,12 @@ impl Mp3Encoder {
                     let start_line = long_starts[start_sfb];
                     let mapped = (0..12)
                         .find(|&sfb| short_starts[sfb] >= start_line)
-                        .unwrap_or(12);
+                        // A start above every short band boundary still
+                        // couples the last band: a short granule of an
+                        // intensity frame never keeps a right channel
+                        // that reaches the top (see the top-band note
+                        // in `crate::stereo`).
+                        .unwrap_or(11);
                     let short_start = mapped.max(MIXED_FIRST_SHORT_SFB);
                     for win in 0..3 {
                         let mut last_nz_sfb: Option<usize> = None;
@@ -5283,7 +5397,12 @@ impl Mp3Encoder {
                     let start_line = long_starts[start_sfb];
                     let short_start = (0..12)
                         .find(|&sfb| short_starts[sfb] >= start_line)
-                        .unwrap_or(12);
+                        // A start above every short band boundary still
+                        // couples the last band: a short granule of an
+                        // intensity frame never keeps a right channel
+                        // that reaches the top (see the top-band note
+                        // in `crate::stereo`).
+                        .unwrap_or(11);
                     for win in 0..3 {
                         // Per-window last non-zero quantized line, in
                         // native bitstream layout (band `sfb` window `win`
@@ -5567,7 +5686,6 @@ impl Mp3Encoder {
             audio_total_bytes += 4 + crc_bytes as u64 + si_bytes as u64 + sch.slot.len() as u64;
             cum_audio_offsets.push(audio_total_bytes);
         }
-        let audio_total_bytes_u32: u32 = audio_total_bytes.try_into().unwrap_or(u32::MAX);
 
         // Step 3a: optional Xing / Info carrier frame.
         //
@@ -5580,45 +5698,13 @@ impl Mp3Encoder {
         // refer to the audio region that follows, per the symmetric
         // [`crate::demuxer::parse_xing_info`] reader on the demuxer's
         // first-frame skip path).
-        let mut written = 0usize;
-        if let Some(template) = xing_template {
-            use crate::xing_info::{XingTagSpec, build_info_frame, flag_bit};
-            // Fill in unresolved frames / bytes / toc fields per the
-            // flag bits. Pre-set fields take precedence.
-            let mut spec = XingTagSpec {
-                id: template.id,
-                flags: template.flags,
-                frames: template.frames,
-                bytes: template.bytes,
-                toc: template.toc,
-                quality: template.quality,
-            };
-            if spec.flags & flag_bit::FRAMES != 0 && spec.frames.is_none() {
-                spec.frames = Some(audio_frame_count);
-            }
-            if spec.flags & flag_bit::BYTES != 0 && spec.bytes.is_none() {
-                spec.bytes = Some(audio_total_bytes_u32);
-            }
-            if spec.flags & flag_bit::TOC != 0 && spec.toc.is_none() {
-                spec.toc = Some(compute_xing_toc(&cum_audio_offsets, audio_total_bytes));
-            }
-            // Carrier header: same as the audio header template but
-            // unpadded (so its size equals the base CBR frame length).
-            let mut carrier_hdr = self.header_template;
-            carrier_hdr.padding = false;
-            let carrier = build_info_frame(&carrier_hdr, &spec)
-                .map_err(|e| StreamEncodeError::Huffman(e.to_string()))?;
-            sink.write_all(&carrier)?;
-            written += carrier.len();
-        }
-
-        // Step 3b: emit each audio frame as header (4 bytes) +
+        let mut audio: Vec<u8> = Vec::with_capacity(audio_total_bytes as usize);
+        // Step 3a: assemble each audio frame as header (4 bytes) +
         // optional CRC (2 bytes per §2.4.3.1) + side_info (`si_bytes`
         // bytes) + slot (variable bytes).
         for (i, sch) in scheduled.iter().enumerate() {
             let hbytes = write_header(&headers[i]);
-            sink.write_all(&hbytes)?;
-            written += 4;
+            audio.extend_from_slice(&hbytes);
             let sib = write_side_info(&side_infos[i]);
             debug_assert_eq!(sib.len(), si_bytes);
             if self.crc_enabled {
@@ -5635,14 +5721,77 @@ impl Mp3Encoder {
                 } else {
                     crate::crc::crc16_layer3(&hbytes, &sib, self.nch as u8)
                 };
-                sink.write_all(&crc.to_be_bytes())?;
-                written += 2;
+                audio.extend_from_slice(&crc.to_be_bytes());
             }
-            sink.write_all(&sib)?;
-            written += sib.len();
-            sink.write_all(&sch.slot)?;
-            written += sch.slot.len();
+            audio.extend_from_slice(&sib);
+            audio.extend_from_slice(&sch.slot);
         }
+
+        // Step 3b: optional information frame, in front of the audio.
+        let mut written = 0usize;
+        if self.info_frame {
+            let spf = u64::from(self.header_template.samples_per_frame());
+            let decoded = u64::from(audio_frame_count) * spf;
+            let delay = (END_TO_END_DELAY - DECODER_DELAY) as u64;
+            let padding = decoded.saturating_sub(delay + self.samples_in);
+            let min_kbps = headers
+                .iter()
+                .filter_map(|h| h.bitrate_kbps)
+                .min()
+                .unwrap_or(0);
+            let carrier = gapless_info_frame(
+                &self.header_template,
+                self.vbr.is_some(),
+                audio_frame_count,
+                &cum_audio_offsets,
+                min_kbps,
+                delay as u16,
+                padding.min(4095) as u16,
+                &audio,
+            )?;
+            sink.write_all(&carrier)?;
+            written += carrier.len();
+        } else if let Some(template) = xing_template {
+            use crate::xing_info::{XingTagSpec, build_info_frame, flag_bit};
+            // Fill in unresolved frames / bytes / toc fields per the
+            // flag bits. Pre-set fields take precedence.
+            let mut spec = XingTagSpec {
+                id: template.id,
+                flags: template.flags,
+                frames: template.frames,
+                bytes: template.bytes,
+                toc: template.toc,
+                quality: template.quality,
+            };
+            if spec.flags & flag_bit::FRAMES != 0 && spec.frames.is_none() {
+                spec.frames = Some(audio_frame_count);
+            }
+            // Carrier header: same as the audio header template but
+            // unpadded (so its size equals the base CBR frame length).
+            let mut carrier_hdr = self.header_template;
+            carrier_hdr.padding = false;
+            // The byte count and the seek table describe the stream
+            // from the first byte of the carrier frame
+            // (`lame-xing-info-tag.md` §2: "file / stream size",
+            // "offsets into the file"); the frame count is the audio
+            // frames after it.
+            let carrier_len = carrier_hdr.frame_len().unwrap_or(0) as u64;
+            let total = carrier_len + audio_total_bytes;
+            if spec.flags & flag_bit::BYTES != 0 && spec.bytes.is_none() {
+                spec.bytes = Some(u32::try_from(total).unwrap_or(u32::MAX));
+            }
+            if spec.flags & flag_bit::TOC != 0 && spec.toc.is_none() {
+                let shifted: Vec<u64> = cum_audio_offsets.iter().map(|o| o + carrier_len).collect();
+                spec.toc = Some(compute_xing_toc(&shifted, total));
+            }
+            let carrier = build_info_frame(&carrier_hdr, &spec)
+                .map_err(|e| StreamEncodeError::Huffman(e.to_string()))?;
+            sink.write_all(&carrier)?;
+            written += carrier.len();
+        }
+
+        sink.write_all(&audio)?;
+        written += audio.len();
         Ok(written)
     }
 }
@@ -5930,53 +6079,22 @@ fn best_table_or(is: &[i32; NUM_LINES], start: usize, end: usize) -> u8 {
 }
 
 /// Bit cost of coding `is[start..end)` as one big-values region under
-/// codebook `table_idx`. Reuses the in-tree
-/// [`crate::huffman::count_huffman_bits`] by shoehorning the range
-/// into "region 2" of a three-region split, with region 0 and
-/// region 1 collapsed to `(start, start)`. Returns `None` if any
-/// pair is not codable by the chosen table (corner test) **or** if
-/// the table's `linbits` cannot represent the magnitudes (corner
-/// test only catches the small tables; the ESC tables' linbits-reach
-/// limit is filtered upstream by the per-table `reach` lookup, so any
-/// `None` returned here is the corner case).
+/// codebook `table_idx` (codewords, ESC fields and sign bits), or
+/// `None` if a pair of the range is not codable by that table.
+///
+/// Only the range itself is costed. (This used to be computed as the
+/// cost of `[0, end)` minus the cost of `[0, start)` under the same
+/// table, which is `None` whenever the *preceding* regions hold a
+/// value the table cannot code — the usual case, since a later region
+/// has the smaller values and the smaller table. The rate loop read
+/// that as "over budget" and raised the gain until the whole spectrum
+/// fitted the smallest table in use, discarding most of the frame's
+/// bits.)
 fn bits_for_range(is: &[i32; NUM_LINES], start: usize, end: usize, table_idx: u8) -> Option<usize> {
     if start >= end {
         return Some(0);
     }
-    // Place the range under region 2 (table_select[2] = idx). Set
-    // big_pairs = end / 2 so the range [start, end) actually carries
-    // pairs. Region 0 / 1 cover [0, start) but with tables 0/1
-    // we'd need them codable too — easier to set region_ends = (0, 0)
-    // and ALSO start = 0 effectively, BUT the caller has start > 0.
-    //
-    // Simpler: when start > 0, count the FULL [0, end) range under
-    // `table_idx` and subtract the [0, start) cost under the same
-    // table. Both share `table_idx`, so the additive split is exact.
-    let full = single_table_bits_from_zero(is, end, table_idx)?;
-    if start == 0 {
-        return Some(full);
-    }
-    let head = single_table_bits_from_zero(is, start, table_idx)?;
-    Some(full - head)
-}
-
-/// Bit cost of coding `is[0..end)` as ONE big-values region under
-/// `table_idx`. Calls [`crate::huffman::count_huffman_bits`] with
-/// `big_pairs = end / 2`, three regions collapsed to a single one at
-/// position 0..end via `region_ends = (end, end)` and
-/// `table_select = [table_idx, 0, 0]`. Returns `None` only when a
-/// pair in `[0, end)` is not codable by `table_idx`.
-fn single_table_bits_from_zero(is: &[i32; NUM_LINES], end: usize, table_idx: u8) -> Option<usize> {
-    if end == 0 {
-        return Some(0);
-    }
-    let end = end.min(NUM_LINES);
-    let end = end - (end % 2); // round down to even
-    if end == 0 {
-        return Some(0);
-    }
-    let big_pairs = end / 2;
-    crate::huffman::count_huffman_bits(is, big_pairs, (end, end), [table_idx, 0, 0], 0, false)
+    crate::huffman::region_bits_with_table(is, start, end.min(NUM_LINES), table_idx)
 }
 
 /// A default long-block granule-channel record: window_switching off,
@@ -6264,7 +6382,98 @@ fn compute_xing_toc(cum_offsets: &[u64], total_bytes: u64) -> [u8; 100] {
         let scaled = (256u64 * offset) / total_bytes;
         *slot = scaled.min(255) as u8;
     }
+    // Position 0 % is the start of the stream (the information frame
+    // itself when the offsets are counted from it).
+    toc[0] = 0;
     toc
+}
+
+/// Build the gapless information frame of [`Mp3Encoder::enable_info_frame`]:
+/// a silent frame with the Xing / Info fields and the extension that
+/// declares the encoder delay and the end padding.
+#[allow(clippy::too_many_arguments)]
+fn gapless_info_frame(
+    template: &Mp3FrameHeader,
+    vbr: bool,
+    frames: u32,
+    cum_audio_offsets: &[u64],
+    min_kbps: u32,
+    delay: u16,
+    padding: u16,
+    audio: &[u8],
+) -> Result<Vec<u8>, StreamEncodeError> {
+    use crate::lame_tag::{ExtensionFields, LAME_TAG_FIELDS_LEN, crc16_reflected, write_extension};
+    use crate::xing_info::{XingTagSpec, build_info_frame, flag_bit};
+    let si_bytes = side_info_byte_len(template.version, template.channel_count() as usize);
+    let ext_at = 4 + si_bytes + crate::lame_tag::LAME_MAGIC_OFFSET_ALL_FLAGS;
+    let needed = ext_at + LAME_TAG_FIELDS_LEN;
+    // The stream's own frame size when the fields fit, else the
+    // smallest ladder bitrate whose frame holds them.
+    let mut carrier_hdr = *template;
+    carrier_hdr.padding = false;
+    carrier_hdr.crc_protected = false;
+    if carrier_hdr.frame_len().is_none_or(|l| l < needed) {
+        const LADDER_MPEG1: [u32; 14] = [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ];
+        const LADDER_LSF: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+        let ladder = if template.version.is_lsf() {
+            LADDER_LSF
+        } else {
+            LADDER_MPEG1
+        };
+        let fit = ladder.iter().find_map(|&kbps| {
+            let mut h = make_silent_header(kbps, template.sample_rate_hz, template.mode).ok()?;
+            h.mode_extension = template.mode_extension;
+            h.frame_len().is_some_and(|l| l >= needed).then_some(h)
+        });
+        carrier_hdr = fit.ok_or_else(|| {
+            StreamEncodeError::Huffman("no frame size holds the information frame".into())
+        })?;
+    }
+    // The byte count and the seek table describe the stream from the
+    // first byte of this frame (`lame-xing-info-tag.md` §2: "file /
+    // stream size", "offsets into the file"); the frame count is the
+    // audio frames after it.
+    let carrier_len = carrier_hdr.frame_len().unwrap_or(needed) as u64;
+    let total = carrier_len + audio.len() as u64;
+    let shifted: Vec<u64> = cum_audio_offsets.iter().map(|o| o + carrier_len).collect();
+    let spec = XingTagSpec {
+        id: if vbr {
+            crate::demuxer::XingTagId::Xing
+        } else {
+            crate::demuxer::XingTagId::Info
+        },
+        flags: flag_bit::ALL_FOUR,
+        frames: Some(frames),
+        bytes: Some(u32::try_from(total).unwrap_or(u32::MAX)),
+        toc: Some(compute_xing_toc(&shifted, total)),
+        quality: Some(0),
+    };
+    let mut frame = build_info_frame(&carrier_hdr, &spec)
+        .map_err(|e| StreamEncodeError::Huffman(e.to_string()))?;
+    let stereo_mode = match template.mode {
+        ChannelMode::SingleChannel => 0,
+        ChannelMode::Stereo => 1,
+        ChannelMode::DualChannel => 2,
+        ChannelMode::JointStereo => 3,
+    };
+    let music_length = (frame.len() + audio.len()) as u64;
+    write_extension(
+        &mut frame,
+        ext_at,
+        &ExtensionFields {
+            cbr: !vbr,
+            bitrate_kbps: min_kbps,
+            encoder_delay: delay,
+            zero_padding: padding,
+            stereo_mode,
+            source_rate_hz: template.sample_rate_hz,
+            music_length,
+            music_crc: crc16_reflected(0, audio),
+        },
+    );
+    Ok(frame)
 }
 
 /// Defensive: clamp every `is[i]` magnitude to `bound`, preserving sign.
@@ -7962,8 +8171,8 @@ mod tests {
         for f in FrameWalker::new(&out) {
             let hdr = parse_header(&f.data[..4]).expect("valid header");
             let si = parse_side_info(&hdr, &f.data[4..]).expect("side info parses");
-            for gr in 0..GRANULES {
-                let gc = &si.granules[gr][0];
+            for row in si.granules.iter().take(GRANULES) {
+                let gc = &row[0];
                 assert!(!gc.window_switching_flag, "steady tone must stay long");
                 assert_eq!(gc.block_type, BlockType::Long);
             }
@@ -8006,8 +8215,8 @@ mod tests {
         for f in FrameWalker::new(&out) {
             let hdr = parse_header(&f.data[..4]).expect("valid header");
             let si = parse_side_info(&hdr, &f.data[4..]).expect("side info parses");
-            for gr in 0..GRANULES {
-                seq.push(si.granules[gr][0].block_type);
+            for row in si.granules.iter().take(GRANULES) {
+                seq.push(row[0].block_type);
             }
         }
         assert!(!seq.is_empty());
@@ -8103,11 +8312,11 @@ mod tests {
         for (fidx, frame) in frames.iter().enumerate().take(n) {
             let hdr = parse_header(&frame.data[..4]).unwrap();
             let si = parse_side_info(&hdr, &frame.data[4..]).unwrap();
-            for gr in 0..GRANULES {
+            for (gr, row) in si.granules.iter().enumerate().take(GRANULES) {
                 let g = fidx * GRANULES + gr;
                 let expect = sm.step(flat[g], flat[g + 1]);
                 assert_eq!(
-                    si.granules[gr][0].block_type, expect,
+                    row[0].block_type, expect,
                     "frame {fidx} gr {gr}: emitted block type must equal the \
                      scheduler walk over captured pe > 1800 attacks"
                 );
@@ -8257,9 +8466,9 @@ mod tests {
                 "the intensity-stereo bit must be set"
             );
             let si = parse_side_info(&hdr, &f.data[4..]).expect("side info parses");
-            for gr in 0..GRANULES {
-                let l = &si.granules[gr][0];
-                let r = &si.granules[gr][1];
+            for (gr, row) in si.granules.iter().enumerate().take(GRANULES) {
+                let l = &row[0];
+                let r = &row[1];
                 assert_eq!(
                     l.window_switching_flag, r.window_switching_flag,
                     "frame {nframes} gr {gr}: both channels must share window geometry"

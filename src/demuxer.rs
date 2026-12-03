@@ -1,4 +1,10 @@
-//! MP3 container demuxer.
+//! MPEG audio elementary-stream demuxer (`.mp3` / `.mp2` / `.mp1`).
+//!
+//! The stream is announced under the codec id of the **layer** its
+//! audio frames carry (ISO/IEC 11172-3 §2.4.2.3 `layer` field): `"mp1"`
+//! for Layer I, `"mp2"` for Layer II, `"mp3"` for Layer III — see
+//! [`codec_id_for_layer`]. This crate decodes Layer III only; the
+//! registry resolves the other two ids to their own decoders.
 //!
 //! An `oxideav_core::Demuxer` over an MPEG audio elementary stream: it
 //! skips the ID3v2/ID3v1 frontmatter and trailer, parses the Xing/Info
@@ -79,18 +85,36 @@ use gapless::Gapless;
 /// Format-registry name used by the container registry.
 pub const FORMAT_NAME: &str = "mp3";
 
-/// CodecId stream parameters carry for Layer III audio. Layer I and II
-/// streams are named `mp1` and `mp2` ([`codec_id_for`]).
+/// Codec id announced for a Layer III stream (and registered by this
+/// crate's decoder / encoder).
 pub const CODEC_ID_STR: &str = "mp3";
 
-/// The codec of a stream whose first frame has `layer`, as FFmpeg's MPEG
-/// audio parser names the stream its mp3 demuxer reads
-/// (`ff_mpa_decode_header`: MP1, MP2 or MP3).
-pub fn codec_id_for(layer: Layer) -> &'static str {
+/// Codec id announced for a Layer II stream.
+pub const CODEC_ID_LAYER2_STR: &str = "mp2";
+
+/// Codec id announced for a Layer I stream.
+pub const CODEC_ID_LAYER1_STR: &str = "mp1";
+
+/// The codec id a stream of `layer` frames is announced under:
+/// `"mp1"` / `"mp2"` / `"mp3"` for Layer I / II / III, whatever the
+/// MPEG version (MPEG-1, MPEG-2 LSF, MPEG-2.5).
+#[must_use]
+pub fn codec_id_for_layer(layer: Layer) -> &'static str {
     match layer {
-        Layer::LayerI => "mp1",
-        Layer::LayerII => "mp2",
+        Layer::LayerI => CODEC_ID_LAYER1_STR,
+        Layer::LayerII => CODEC_ID_LAYER2_STR,
         Layer::LayerIII => CODEC_ID_STR,
+    }
+}
+
+/// The `WAVEFORMATEX::wFormatTag` a stream of `layer` frames is
+/// announced with: [`WAVE_FORMAT_MP3`] for Layer III,
+/// [`WAVE_FORMAT_MPEG`] for Layers I and II.
+#[must_use]
+pub fn wave_format_for_layer(layer: Layer) -> u16 {
+    match layer {
+        Layer::LayerI | Layer::LayerII => WAVE_FORMAT_MPEG,
+        Layer::LayerIII => WAVE_FORMAT_MP3,
     }
 }
 
@@ -99,7 +123,10 @@ pub fn codec_id_for(layer: Layer) -> &'static str {
 /// "MPEGLAYER3"). Surfaced on `CodecParameters::tag` so re-muxers can
 /// preserve the original on-wire tag.
 pub const WAVE_FORMAT_MP3: u16 = 0x0055;
-/// `WAVE_FORMAT_MPEG` (0x0050), the tag of Layer I and II audio.
+
+/// `WAVEFORMATEX::wFormatTag` value for MPEG audio Layers I and II
+/// (0x0050, "MPEG"). Surfaced on `CodecParameters::tag` of a Layer I /
+/// Layer II stream.
 pub const WAVE_FORMAT_MPEG: u16 = 0x0050;
 
 /// MP3 metadata extracted from the on-disk container frontmatter.
@@ -193,12 +220,22 @@ pub enum XingTagId {
 /// optional field (if any) starts at offset +8. This module assembles
 /// them in increasing-offset order based on the four guard bits.
 pub fn parse_xing_info(frame_payload: &[u8], side_info_bytes: usize) -> Option<XingTag> {
-    // Header is 4 bytes; CRC (when present) is another 2 — but the
-    // caller's `side_info_bytes` is the value we got from the header,
-    // and the prompt locates the magic "after the side-info bytes of
-    // the first frame", which (per ISO/IEC 11172-3 §2.4.1.7) starts
-    // immediately after the optional CRC. We need the header byte to
-    // know whether CRC is present, so re-parse it here.
+    locate_xing_info(frame_payload, side_info_bytes).map(|(_, tag)| tag)
+}
+
+/// [`parse_xing_info`] plus the frame-relative offset of the magic.
+///
+/// `lame-xing-info-tag.md` §1 tabulates the magic offset from the
+/// frame start by MPEG version and channel mode alone — `4 +
+/// side_info_bytes` — and a CRC-protected carrier frame written by the
+/// tag's originating encoder keeps it there (the tag then overlaps the
+/// last two side-information bytes of the protected layout). That
+/// offset is tried first; the position after the CRC word and the
+/// whole side information is accepted as well.
+pub(crate) fn locate_xing_info(
+    frame_payload: &[u8],
+    side_info_bytes: usize,
+) -> Option<(usize, XingTag)> {
     if frame_payload.len() < 4 {
         return None;
     }
@@ -207,8 +244,16 @@ pub fn parse_xing_info(frame_payload: &[u8], side_info_bytes: usize) -> Option<X
     if header.layer != Layer::LayerIII {
         return None;
     }
-    let crc_bytes = if header.crc_protected { 2 } else { 0 };
-    let magic_offset = 4 + crc_bytes + side_info_bytes;
+    let tabulated = 4 + side_info_bytes;
+    let found = xing_info_at(frame_payload, tabulated).map(|t| (tabulated, t));
+    if found.is_none() && header.crc_protected {
+        return xing_info_at(frame_payload, tabulated + 2).map(|t| (tabulated + 2, t));
+    }
+    found
+}
+
+/// Parse the Xing / Info fields whose magic starts at `magic_offset`.
+fn xing_info_at(frame_payload: &[u8], magic_offset: usize) -> Option<XingTag> {
     let magic_end = magic_offset + 4;
     if magic_end > frame_payload.len() {
         return None;
@@ -281,24 +326,18 @@ pub fn parse_xing_info(frame_payload: &[u8], side_info_bytes: usize) -> Option<X
     })
 }
 
-/// Compute the byte offset of the LAME-extension magic inside an MP3
-/// carrier frame, given the [`XingTag`] that precedes it.
+/// Compute the byte offset of the LAME-extension encoder string
+/// inside an MP3 carrier frame, given the [`XingTag`] that precedes
+/// it.
 ///
-/// Per `docs/audio/mp3/lame-xing-info-tag.md`, on the worked
-/// MPEG-1-stereo example with **all four** Xing flags set the LAME
-/// magic sits at absolute `$9A` and the Xing magic at `$24` — i.e.
-/// 118 bytes after the Xing magic. The 118 figure breaks down as
-/// `4 (Xing magic) + 4 (flags) + 4 (frames) + 4 (bytes) + 100 (toc) +
-/// 4 (quality) − 2 (overlap between the trailing quality bytes and
-/// the leading encoder-version bytes)`. The returned offset is
-/// **frame-relative** — zero is the `0xFFE0...` sync byte at the
-/// start of the frame.
-///
-/// Returns `None` when fewer than all four Xing flag bits are set.
-/// The staged doc only documents the all-flags-set carrier-frame
-/// layout, and we refuse to guess where the LAME magic lands for the
-/// flag combinations the staged doc does not cover (DOCS-GAP — see
-/// the module-level comment).
+/// The extension starts right after the last Xing / Info field that
+/// is present (`lame-xing-info-tag.md` §2: "each present bit appends
+/// its field, in order"): `8` bytes of magic + flags, then `4` for
+/// frames, `4` for bytes, `100` for the TOC and `4` for the quality
+/// field, each only when flagged — 120 bytes after the Xing magic
+/// with all four. `header_bytes + side_info_bytes` is the
+/// frame-relative offset of the Xing / Info magic; the returned
+/// offset is frame-relative too.
 #[must_use]
 #[doc(hidden)] // internal: demuxer layout helper, public for tests only (not stable API)
 pub fn lame_magic_offset(
@@ -306,13 +345,13 @@ pub fn lame_magic_offset(
     side_info_bytes: usize,
     xing: &XingTag,
 ) -> Option<usize> {
-    const ALL_FOUR: u32 = 0x0F;
-    if xing.flags & ALL_FOUR != ALL_FOUR {
-        return None;
+    let mut after_xing = 8usize;
+    for (bit, width) in [(0x1u32, 4usize), (0x2, 4), (0x4, 100), (0x8, 4)] {
+        if xing.flags & bit != 0 {
+            after_xing += width;
+        }
     }
-    // header + (CRC bytes — caller already accounted for them in
-    // header_bytes if needed) + side info + Xing-magic-relative 118.
-    Some(header_bytes + side_info_bytes + crate::lame_tag::LAME_MAGIC_OFFSET_ALL_FLAGS)
+    Some(header_bytes + side_info_bytes + after_xing)
 }
 
 /// Return the Layer-III side-info length implied by an MPEG version
@@ -394,38 +433,44 @@ fn detect_id3v1(input: &mut Box<dyn ReadSeek>, total_len: u64) -> Result<bool> {
     Ok(n == 3 && &tag == b"TAG")
 }
 
-/// How many frames follow one another from `buf[at]`: each a valid header
-/// of the first's layer, version and rate, at the distance the previous
-/// one's size gives (FFmpeg's mp3_read_probe counts frames this way).
-fn consecutive_frames(buf: &[u8], mut at: usize) -> usize {
-    let mut first = None;
-    let mut n = 0;
-    while at + 4 <= buf.len() {
-        let Ok(h) = parse_header(&buf[at..at + 4]) else {
-            break;
-        };
-        let key = (h.layer, h.version, h.sample_rate_hz);
-        if *first.get_or_insert(key) != key {
-            break;
-        }
-        let Some(len) = h.frame_len().filter(|&l| l > 4) else {
-            break;
-        };
-        n += 1;
-        at += len;
+/// `true` when `buf[off..]` starts with an MPEG audio frame header
+/// the probe trusts.
+///
+/// A Layer III header is taken on its own. Layers I and II share the
+/// syncword but are rarer, so when the buffer reaches the next frame
+/// (table bitrate), that position must hold a header of the same MPEG
+/// version, layer and sampling frequency.
+fn probe_frame_at(buf: &[u8], off: usize) -> bool {
+    let Some(head) = buf.get(off..off + 4) else {
+        return false;
+    };
+    let Ok(h) = parse_header(head) else {
+        return false;
+    };
+    if h.layer == Layer::LayerIII {
+        return true;
     }
-    n
+    let Some(len) = h.frame_len() else {
+        // Free format: the length is not in the header.
+        return true;
+    };
+    match buf.get(off + len..off + len + 4) {
+        Some(next) => parse_header(next).is_ok_and(|n| {
+            n.version == h.version && n.layer == h.layer && n.sample_rate_hz == h.sample_rate_hz
+        }),
+        None => true,
+    }
 }
 
 /// Container-level probe — `register_probe` invokes this with the
-/// first ~256 KB of an unknown input to score it as MPEG audio.
+/// first ~256 KB of an unknown input to score it as an MPEG audio
+/// elementary stream (any layer).
 ///
-/// Returns a high score on the canonical ID3v2 / "Xing" / "Info" /
-/// frame-sync prefixes, a lower score on a bare frame sync, and zero
-/// otherwise. The extension hint `.mp3` (or `.mp2`/`.mp1`) bumps the
-/// confidence for streams that only carry a frame-sync prefix. Layer I
-/// and II syncs are easier to mistake, so they count only when four frames
-/// follow one another (as FFmpeg's probe counts frames for every layer).
+/// Returns 100 for an ID3v2 tag followed by a frame header, or a frame
+/// header at offset 0 with the `.mp3` / `.mp2` / `.mp1` / `.m2a` /
+/// `.mpa` extension hint; 75 for a frame header at offset 0 without the
+/// hint; zero otherwise. A Layer I / II header must be followed by a
+/// second one when the buffer reaches that far (see [`probe_frame_at`]).
 pub fn probe(p: &ProbeData) -> u8 {
     // ID3v2 prefix at the start — strongest signal, since the tag
     // could otherwise be a different audio container that also
@@ -434,23 +479,13 @@ pub fn probe(p: &ProbeData) -> u8 {
     if p.buf.len() >= 10
         && &p.buf[..3] == b"ID3"
         && let Some(total) = id3v2_total_len(&p.buf[..10])
+        && let Ok(off) = usize::try_from(total)
+        && probe_frame_at(p.buf, off)
     {
-        let off = total as usize;
-        if off + 4 <= p.buf.len() && p.buf[off] == 0xFF && (p.buf[off + 1] & 0xE0) == 0xE0 {
-            match parse_header(&p.buf[off..off + 4]) {
-                Ok(h) if h.layer == Layer::LayerIII => return 100,
-                Ok(_) if consecutive_frames(p.buf, off) >= 4 => return 100,
-                _ => {}
-            }
-        }
+        return 100;
     }
-    // Bare frame sync at offset 0.
-    if p.buf.len() >= 4
-        && p.buf[0] == 0xFF
-        && (p.buf[1] & 0xE0) == 0xE0
-        && let Ok(h) = parse_header(&p.buf[..4])
-        && (h.layer == Layer::LayerIII || consecutive_frames(p.buf, 0) >= 4)
-    {
+    // Bare frame header at offset 0.
+    if probe_frame_at(p.buf, 0) {
         return if matches!(
             p.ext,
             Some("mp3") | Some("mp2") | Some("mp1") | Some("m2a") | Some("mpa")
@@ -466,7 +501,7 @@ pub fn probe(p: &ProbeData) -> u8 {
     0
 }
 
-/// Install the MP3 demuxer + extension + probe into a
+/// Install the MPEG audio demuxer + extensions + probe into a
 /// `ContainerRegistry`. Called by [`crate::register`].
 pub fn register_container(reg: &mut ContainerRegistry) {
     reg.register_demuxer(FORMAT_NAME, open_demuxer);
@@ -486,18 +521,35 @@ fn open_demuxer(input: Box<dyn ReadSeek>, _codecs: &dyn CodecResolver) -> Result
     Ok(Box::new(demuxer))
 }
 
-/// The MP3 demuxer.
+/// The MPEG audio elementary-stream demuxer.
+///
+/// # Layer and codec id
+///
+/// The one stream it exposes carries the codec id and codec tag of the
+/// layer of its first audio frame ([`codec_id_for_layer`],
+/// [`wave_format_for_layer`]); [`Self::layer`] reports it. Frame
+/// durations follow the layer: 384 samples for Layer I, 1152 for
+/// Layer II, 1152 (MPEG-1) or 576 (MPEG-2 LSF / MPEG-2.5) for
+/// Layer III. Xing / Info frames exist in Layer III streams only.
+///
+/// **A change of layer is a change of codec, and ends the stream.** A
+/// stream has one codec id, and a decoder for one layer cannot decode
+/// another, so the frames of a different layer are never emitted under
+/// the first layer's label: the stream's packets, frame count,
+/// duration and seek range all stop at the first frame whose layer
+/// differs. [`Self::layer_change_offset`] reports where that frame
+/// sits, so a caller can open the remainder as a stream of its own.
 ///
 /// # Mid-stream header changes
 ///
-/// The stream may switch sampling frequency, MPEG version (MPEG-1 /
-/// MPEG-2 LSF / MPEG-2.5), layer, channel mode, bitrate or free-format
-/// slot count at any frame boundary — a byte-concatenation of files
+/// Within one layer the stream may switch sampling frequency, MPEG
+/// version (MPEG-1 / MPEG-2 LSF / MPEG-2.5), channel mode, bitrate or
+/// free-format slot count at any frame boundary — a byte-concatenation of files
 /// does exactly that, and may also carry the later files' ID3v2 tags,
 /// ID3v1 trailers and Xing / Info frames in between. Every audio frame
 /// is emitted once; tags and info frames are stepped over. A header
 /// exactly where the previous frame ended that keeps the version /
-/// layer / sampling frequency is trusted; one that switches them must
+/// sampling frequency is trusted; one that switches them must
 /// be followed by a header with its own key; a candidate found by
 /// scanning must chain three more correctly-spaced headers, so a
 /// resync cannot lock onto a false sync inside main data.
@@ -547,9 +599,14 @@ pub struct Mp3Demuxer {
     first_audio_frame_offset: u64,
     /// Total file length.
     total_len: u64,
-    /// End-of-audio offset = `total_len - 128` when an ID3v1 trailer
-    /// was detected, else `total_len`.
+    /// End-of-audio offset: where the first frame of a different
+    /// layer starts, else `total_len - 128` when an ID3v1 trailer was
+    /// detected, else `total_len`.
     audio_end_offset: u64,
+    /// Layer of the stream's audio frames.
+    layer: Layer,
+    /// Offset of the first frame of a different layer, if any.
+    layer_change_offset: Option<u64>,
     /// Current read cursor inside the audio region.
     cursor: u64,
     /// Whether `cursor` sits exactly where the previous frame ended.
@@ -570,7 +627,7 @@ pub struct Mp3Demuxer {
     /// Number of audio frames (info frames excluded).
     audio_frames: u64,
     /// Number of framing-key changes (sampling frequency / MPEG
-    /// version / layer / free-format switches) between audio frames.
+    /// version / free-format switches) between audio frames.
     framing_switches: u64,
     /// Sparse seek index: every [`SEEK_INDEX_STRIDE`]-th audio frame.
     seek_index: Vec<SeekPoint>,
@@ -617,6 +674,8 @@ impl std::fmt::Debug for Mp3Demuxer {
             .field("first_audio_frame_offset", &self.first_audio_frame_offset)
             .field("total_len", &self.total_len)
             .field("audio_end_offset", &self.audio_end_offset)
+            .field("layer", &self.layer)
+            .field("layer_change_offset", &self.layer_change_offset)
             .field("cursor", &self.cursor)
             .field("sample_rate", &self.sample_rate)
             .field("next_ticks", &self.next_ticks)
@@ -631,7 +690,8 @@ impl std::fmt::Debug for Mp3Demuxer {
 }
 
 impl Mp3Demuxer {
-    /// Open an MP3 stream from a generic [`ReadSeek`] source.
+    /// Open an MPEG audio elementary stream (any layer) from a generic
+    /// [`ReadSeek`] source.
     pub fn open(input: Box<dyn ReadSeek>) -> Result<Self> {
         let mut input: Box<dyn ReadSeek> = Box::new(CachedInput::new(input));
         // 1. Bound the input length so we can spot ID3v1 trailers.
@@ -703,21 +763,17 @@ impl Mp3Demuxer {
 
         let channels = first_header.channel_count();
         let side_bytes = side_info_len(first_header.version, channels);
-        let xing = parse_xing_info(&first_frame_buf, side_bytes);
+        let located = locate_xing_info(&first_frame_buf, side_bytes);
 
-        // 5b. LAME-extension tag (gapless playback). Only attempted
-        //     when all four Xing flag bits are set, since that is the
-        //     only layout `docs/audio/mp3/lame-xing-info-tag.md`
-        //     documents. The encoder version, encoder-delay /
-        //     zero-padding pair, and the rest of the LAME-defined
-        //     fields are unpacked from the canonical
-        //     `header_bytes + side_info_bytes + 118` byte offset.
-        let lame = xing.as_ref().and_then(|xt| {
-            let crc_bytes = if first_header.crc_protected { 2 } else { 0 };
-            let header_bytes = 4 + crc_bytes;
-            let off = lame_magic_offset(header_bytes, side_bytes, xt)?;
+        // 5b. LAME-extension tag (gapless playback): the encoder
+        //     version, encoder-delay / zero-padding pair, and the
+        //     rest of the extension fields follow the last Xing /
+        //     Info field present.
+        let lame = located.as_ref().and_then(|(magic_offset, xt)| {
+            let off = lame_magic_offset(magic_offset - side_bytes, side_bytes, xt)?;
             parse_lame_tag(&first_frame_buf, off).ok()
         });
+        let xing = located.map(|(_, xt)| xt);
 
         // 5c. Gapless playback, read the way FFmpeg reads the info tag
         //     (any Xing flag subset, LAME / Lavf / Lavc encoders), and,
@@ -764,8 +820,17 @@ impl Mp3Demuxer {
         let mut audio_frames: u64 = 0;
         let mut framing_switches: u64 = 0;
         let mut last_key: Option<FramingKey> = None;
+        let mut layer_change_offset: Option<u64> = None;
         let mut cur = Some(first);
         while let Some(f) = cur {
+            // A frame of another layer than the stream's audio frames
+            // is another codec: the stream ends in front of it.
+            if let Some((_, _, audio)) = &first_audio
+                && f.header.layer != audio.layer
+            {
+                layer_change_offset = Some(f.offset);
+                break;
+            }
             if !f.info_frame && f.offset >= audio_start {
                 if first_audio.is_none() {
                     first_audio = Some((f.offset, before, f.header));
@@ -802,11 +867,12 @@ impl Mp3Demuxer {
             Some(v) => v,
             None => (first.end(), state, first_header),
         };
+        let layer = audio_header.layer;
+        // Packets, seeks and the duration stop where the layer changes.
+        let audio_end_offset = layer_change_offset.unwrap_or(audio_end_offset);
 
-        // 7. Build the StreamInfo from the frame audio starts at. The
-        //    codec parameters carry the same MP3 WAVEFORMATEX tag
-        //    muxers consume to round-trip into AVI/WAV containers.
-        let start_header = audio_header;
+        // 7. Build the StreamInfo from the first audio frame. The
+        //    codec id and the WAVEFORMATEX tag are those of its layer.
         let sample_rate = audio_header.sample_rate_hz;
         let samples_per_frame = first_header.samples_per_frame();
         // Free-format streams have no table bitrate, but a fixed one:
@@ -839,16 +905,11 @@ impl Mp3Demuxer {
                     _ => Some(duration_samples),
                 });
 
-        let layer = start_header.layer;
-        let mut params = CodecParameters::audio(CodecId::new(codec_id_for(layer)));
+        let mut params = CodecParameters::audio(CodecId::new(codec_id_for_layer(layer)));
         params.sample_rate = Some(sample_rate);
         params.channels = Some(audio_header.channel_count() as u16);
         params.bit_rate = bitrate_bps.map(|b| b as u64);
-        params.tag = Some(CodecTag::wave_format(if layer == Layer::LayerIII {
-            WAVE_FORMAT_MP3
-        } else {
-            WAVE_FORMAT_MPEG
-        }));
+        params.tag = Some(CodecTag::wave_format(wave_format_for_layer(layer)));
 
         let stream = StreamInfo {
             index: 0,
@@ -870,6 +931,8 @@ impl Mp3Demuxer {
             first_audio_frame_offset,
             total_len,
             audio_end_offset,
+            layer,
+            layer_change_offset,
             cursor: first_audio_frame_offset,
             on_boundary: true,
             state: cursor_state,
@@ -962,11 +1025,27 @@ impl Mp3Demuxer {
         self.first_audio_frame_offset
     }
 
-    /// One-past-the-end byte offset of the audio region (file end
-    /// minus the ID3v1 trailer, if any).
+    /// One-past-the-end byte offset of the stream's audio region: the
+    /// start of the first frame of a different layer when there is
+    /// one, else the file end minus the ID3v1 trailer, if any.
     #[must_use]
     pub fn audio_end_offset(&self) -> u64 {
         self.audio_end_offset
+    }
+
+    /// Layer of the stream's audio frames; fixes the announced codec
+    /// id ([`codec_id_for_layer`]).
+    #[must_use]
+    pub fn layer(&self) -> Layer {
+        self.layer
+    }
+
+    /// Byte offset of the first frame whose layer differs from
+    /// [`Self::layer`], where this stream ends; `None` when every
+    /// frame of the file has the same layer.
+    #[must_use]
+    pub fn layer_change_offset(&self) -> Option<u64> {
+        self.layer_change_offset
     }
 
     /// True when the open() probe identified the stream as VBR via
@@ -985,8 +1064,8 @@ impl Mp3Demuxer {
     }
 
     /// Number of points where consecutive audio frames change their
-    /// framing — sampling frequency, MPEG version, layer, or free
-    /// format versus table bitrate. Zero for a stream that never
+    /// framing — sampling frequency, MPEG version, or free format
+    /// versus table bitrate (a layer change ends the stream instead). Zero for a stream that never
     /// switches. Channel-mode and bitrate changes do not count.
     #[must_use]
     pub fn framing_switch_count(&self) -> u64 {
@@ -1198,7 +1277,7 @@ impl Mp3Demuxer {
     }
 }
 
-/// Open an MP3 demuxer over a file path. Convenience helper that
+/// Open the MPEG audio demuxer over a file path. Convenience helper that
 /// mirrors the direct-API convention used elsewhere in the workspace.
 pub fn open_file_demuxer<P: AsRef<std::path::Path>>(path: P) -> Result<Mp3Demuxer> {
     let f = File::open(path)?;
@@ -1589,6 +1668,200 @@ mod tests {
         );
     }
 
+    /// `n` identical frames with header fields `(version_bits,
+    /// layer_bits, bitrate_index, sampling_index, mode)` and a zero
+    /// body, plus the parsed header.
+    fn layer_stream(
+        version_bits: u32,
+        layer_bits: u32,
+        bitrate_index: u32,
+        sampling_index: u32,
+        mode: u32,
+        n: usize,
+    ) -> (Vec<u8>, Mp3FrameHeader) {
+        let raw: u32 = (0x7FF << 21)
+            | (version_bits << 19)
+            | (layer_bits << 17)
+            | (1 << 16)
+            | (bitrate_index << 12)
+            | (sampling_index << 10)
+            | (mode << 6);
+        let hdr = raw.to_be_bytes();
+        let h = parse_header(&hdr).expect("header parses");
+        let len = h.frame_len().expect("table bitrate");
+        let mut stream = Vec::new();
+        for _ in 0..n {
+            stream.extend_from_slice(&hdr);
+            stream.resize(stream.len() + len - 4, 0);
+        }
+        (stream, h)
+    }
+
+    /// The stream is announced under the codec id and tag of its
+    /// layer, with that layer's frame duration and frame lengths, for
+    /// MPEG-1, MPEG-2 LSF and MPEG-2.5 headers, mono and stereo.
+    #[test]
+    fn codec_id_tag_and_timing_follow_the_layer() {
+        // (version bits, layer bits, bitrate index, sampling index,
+        //  mode, codec id, tag, samples per frame, rate, frame bytes)
+        type Case = (u32, u32, u32, u32, u32, &'static str, u16, i64, u32, usize);
+        #[rustfmt::skip]
+        let cases: [Case; 12] = [
+            // MPEG-1 Layer I, 192 kbit/s, 44.1 kHz: floor(12*192000/44100) = 52 slots of 4 bytes.
+            (0b11, 0b11, 6, 0, 0, "mp1", 0x0050, 384, 44_100, 208),
+            // MPEG-1 Layer I, 448 kbit/s, 48 kHz, mono: 112 slots.
+            (0b11, 0b11, 14, 1, 3, "mp1", 0x0050, 384, 48_000, 448),
+            // MPEG-2 LSF Layer I, 128 kbit/s, 24 kHz: 64 slots.
+            (0b10, 0b11, 8, 1, 0, "mp1", 0x0050, 384, 24_000, 256),
+            // MPEG-2.5 Layer I, 64 kbit/s, 8 kHz, mono: 96 slots.
+            (0b00, 0b11, 4, 2, 3, "mp1", 0x0050, 384, 8_000, 384),
+            // MPEG-1 Layer II, 192 kbit/s, 48 kHz: 144*192000/48000.
+            (0b11, 0b10, 10, 1, 0, "mp2", 0x0050, 1152, 48_000, 576),
+            // MPEG-1 Layer II, 64 kbit/s, 32 kHz, mono.
+            (0b11, 0b10, 4, 2, 3, "mp2", 0x0050, 1152, 32_000, 288),
+            // MPEG-2 LSF Layer II, 64 kbit/s, 22.05 kHz: floor(144*64000/22050).
+            (0b10, 0b10, 8, 0, 0, "mp2", 0x0050, 1152, 22_050, 417),
+            // MPEG-2 LSF Layer II, 32 kbit/s, 16 kHz, mono.
+            (0b10, 0b10, 4, 2, 3, "mp2", 0x0050, 1152, 16_000, 288),
+            // MPEG-2.5 Layer II, 32 kbit/s, 12 kHz, mono.
+            (0b00, 0b10, 4, 1, 3, "mp2", 0x0050, 1152, 12_000, 384),
+            // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz.
+            (0b11, 0b01, 9, 0, 0, "mp3", 0x0055, 1152, 44_100, 417),
+            // MPEG-2 LSF Layer III, 64 kbit/s, 24 kHz: 72*64000/24000.
+            (0b10, 0b01, 8, 1, 0, "mp3", 0x0055, 576, 24_000, 192),
+            // MPEG-2.5 Layer III, 32 kbit/s, 8 kHz, mono.
+            (0b00, 0b01, 4, 2, 3, "mp3", 0x0055, 576, 8_000, 288),
+        ];
+        const N: usize = 40; // crosses the seek-index stride
+        for (vb, lb, bi, si, mode, id, tag, spf, rate, bytes) in cases {
+            let what = format!("version {vb:02b} layer {lb:02b} rate {rate}");
+            let (stream, h) = layer_stream(vb, lb, bi, si, mode, N);
+            assert_eq!(stream.len(), N * bytes, "{what}: frame length");
+            let p = ProbeData {
+                buf: &stream,
+                ext: None,
+            };
+            assert_eq!(probe(&p), 75, "{what}: probe");
+            let mut d = Mp3Demuxer::open(Box::new(Cursor::new(stream))).expect("open");
+            assert_eq!(d.layer(), h.layer, "{what}");
+            assert_eq!(d.layer_change_offset(), None, "{what}");
+            assert!(d.xing().is_none(), "{what}");
+            let st = d.streams()[0].clone();
+            assert_eq!(st.params.codec_id.as_str(), id, "{what}: codec id");
+            assert_eq!(
+                st.params.tag,
+                Some(CodecTag::wave_format(tag)),
+                "{what}: codec tag"
+            );
+            assert_eq!(st.params.sample_rate, Some(rate), "{what}");
+            let channels = if mode == 3 { 1 } else { 2 };
+            assert_eq!(st.params.channels, Some(channels), "{what}");
+            assert_eq!(
+                st.params.bit_rate,
+                h.bitrate_kbps.map(|k| u64::from(k) * 1000),
+                "{what}"
+            );
+            assert_eq!(st.time_base, TimeBase::new(1, i64::from(rate)), "{what}");
+            assert_eq!(st.duration, Some(N as i64 * spf), "{what}: duration");
+            assert_eq!(d.audio_frame_count(), N as u64, "{what}");
+            assert_eq!(
+                d.duration_micros(),
+                Some(N as i64 * spf * 1_000_000 / i64::from(rate)),
+                "{what}"
+            );
+            for i in 0..N as i64 {
+                let pkt = d.next_packet().expect("packet");
+                assert_eq!(pkt.data.len(), bytes, "{what}: packet {i} size");
+                assert_eq!(pkt.pts, Some(i * spf), "{what}: packet {i} pts");
+                assert_eq!(pkt.duration, Some(spf), "{what}: packet {i} duration");
+                // Zero body: Layers I / II have no reservoir, and the
+                // Layer III back-pointer is zero.
+                assert!(pkt.flags.keyframe, "{what}: packet {i} keyframe");
+            }
+            assert!(matches!(d.next_packet(), Err(Error::Eof)), "{what}");
+            // Seek into frame 35 (past the second index entry).
+            assert_eq!(d.seek_to(0, 35 * spf + 7).unwrap(), 35 * spf, "{what}");
+            assert_eq!(d.next_packet().unwrap().pts, Some(35 * spf), "{what}");
+        }
+    }
+
+    /// A layer change is a codec change: the stream keeps the first
+    /// layer's label and ends in front of the first frame of another
+    /// layer, in both directions and at an unchanged sampling
+    /// frequency.
+    #[test]
+    fn layer_change_ends_the_stream() {
+        let (l1, _) = layer_stream(0b11, 0b11, 6, 1, 0, 5);
+        let (l2, _) = layer_stream(0b11, 0b10, 10, 1, 0, 6);
+        let (l3, _) = layer_stream(0b11, 0b01, 9, 1, 0, 7);
+        for (a, b, id, frames, spf) in [
+            (&l2, &l3, "mp2", 6i64, 1152i64),
+            (&l3, &l2, "mp3", 7, 1152),
+            (&l1, &l2, "mp1", 5, 384),
+            (&l3, &l1, "mp3", 7, 1152),
+        ] {
+            let mut joined = a.clone();
+            joined.extend_from_slice(b);
+            // The first layer comes back after the foreign run: still
+            // not part of the stream.
+            joined.extend_from_slice(a);
+            let mut d = Mp3Demuxer::open(Box::new(Cursor::new(joined))).expect("open");
+            let st = &d.streams()[0];
+            assert_eq!(st.params.codec_id.as_str(), id);
+            assert_eq!(st.duration, Some(frames * spf));
+            assert_eq!(d.audio_frame_count(), frames as u64);
+            assert_eq!(d.framing_switch_count(), 0);
+            assert_eq!(d.layer_change_offset(), Some(a.len() as u64));
+            assert_eq!(d.audio_end_offset(), a.len() as u64);
+            let mut bytes = Vec::new();
+            while let Ok(p) = d.next_packet() {
+                assert_eq!(parse_header(&p.data).unwrap().layer, d.layer());
+                bytes.extend_from_slice(&p.data);
+            }
+            assert!(&bytes == a, "exactly the first layer's frames come out");
+            assert!(matches!(d.next_packet(), Err(Error::Eof)));
+            // A seek to the last sample lands on the last frame of
+            // the stream.
+            assert_eq!(d.seek_to(0, frames * spf - 1).unwrap(), (frames - 1) * spf);
+            assert_eq!(d.next_packet().unwrap().pts, Some((frames - 1) * spf));
+            assert!(matches!(d.next_packet(), Err(Error::Eof)));
+        }
+    }
+
+    /// Layer I / II probe: a lone header at the end of the buffer is
+    /// taken; one followed by bytes that are not a matching header is
+    /// not.
+    #[test]
+    fn probe_layer_one_and_two() {
+        for lb in [0b11u32, 0b10] {
+            let (stream, h) = layer_stream(0b11, lb, 6, 1, 0, 2);
+            let len = h.frame_len().unwrap();
+            for (ext, score) in [(None, 75), (Some("mp2"), 100), (Some("mp1"), 100)] {
+                let p = ProbeData { buf: &stream, ext };
+                assert_eq!(probe(&p), score);
+                let p = ProbeData {
+                    buf: &stream[..4],
+                    ext,
+                };
+                assert_eq!(probe(&p), score);
+            }
+            let mut broken = stream.clone();
+            broken[len] = 0x00;
+            let p = ProbeData {
+                buf: &broken,
+                ext: Some("mp2"),
+            };
+            assert_eq!(probe(&p), 0);
+            let mut id3 = vec![b'I', b'D', b'3', 3, 0, 0x00, 0, 0, 0, 0x00];
+            id3.extend_from_slice(&stream);
+            let p = ProbeData {
+                buf: &id3,
+                ext: None,
+            };
+            assert_eq!(probe(&p), 100);
+        }
+    }
+
     /// Probe scores: ID3v2 + frame sync = 100; bare frame sync with
     /// no extension hint = 75; bare frame sync with .mp3 = 100;
     /// arbitrary noise = 0.
@@ -1778,32 +2051,43 @@ mod tests {
             toc: Some([0u8; 100]),
             quality: Some(0),
         };
-        // MPEG-1 stereo: 4 header + 32 side-info + 118 = $9A absolute
-        // = 154 — matches the staged doc's worked example.
+        // MPEG-1 stereo: 4 header + 32 side-info + 120 = $9C absolute
+        // = 156.
         assert_eq!(
             lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt),
-            Some(4 + 32 + 118)
+            Some(4 + 32 + 120)
         );
-        // MPEG-1 mono: 4 header + 17 + 118.
+        // MPEG-1 mono: 4 header + 17 + 120.
         assert_eq!(
             lame_magic_offset(4, SIDE_INFO_BYTES_MONO, &xt),
-            Some(4 + 17 + 118)
+            Some(4 + 17 + 120)
         );
-        // MPEG-2/2.5 stereo: 4 + 17 + 118.
+        // MPEG-2/2.5 stereo: 4 + 17 + 120.
         assert_eq!(
             lame_magic_offset(4, SIDE_INFO_BYTES_LSF_STEREO, &xt),
-            Some(4 + 17 + 118)
+            Some(4 + 17 + 120)
         );
-        // MPEG-2/2.5 mono: 4 + 9 + 118.
+        // MPEG-2/2.5 mono: 4 + 9 + 120.
         assert_eq!(
             lame_magic_offset(4, SIDE_INFO_BYTES_LSF_MONO, &xt),
-            Some(4 + 9 + 118)
+            Some(4 + 9 + 120)
         );
-        // Fewer than all four flags → docs-gap, return None.
-        xt.flags = 0x07; // missing VBR_SCALE
-        assert_eq!(lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt), None);
-        xt.flags = 0x0E; // missing FRAMES
-        assert_eq!(lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt), None);
+        // Fewer flags: the extension follows the fields present.
+        xt.flags = 0x07; // no quality field
+        assert_eq!(
+            lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt),
+            Some(4 + 32 + 116)
+        );
+        xt.flags = 0x0E; // no frames field
+        assert_eq!(
+            lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt),
+            Some(4 + 32 + 116)
+        );
+        xt.flags = 0x01; // frames only
+        assert_eq!(
+            lame_magic_offset(4, SIDE_INFO_BYTES_STEREO, &xt),
+            Some(4 + 32 + 12)
+        );
     }
 
     /// Build a synthetic carrier-frame buffer ("Xing" + all four
@@ -1821,12 +2105,9 @@ mod tests {
 
         // Carrier frame: Xing magic at 4+32=36; flags 0x0F at +40;
         // frames=n_audio at +44; bytes=n_audio*frame_len at +48; toc at
-        // +52..152; quality=0 at +152..156. The LAME magic falls at
-        // +154 (4 + 32 + 118) and overlaps the last 2 bytes of the
-        // quality field — i.e. the high 2 bytes of "LAME" overwrite
-        // the last 2 zero bytes of quality. Total LAME extension run
-        // is 38 bytes ending at +154+38 = +192, comfortably inside
-        // the 417-byte frame slot.
+        // +52..152; quality=0 at +152..156. The encoder string follows
+        // at +156 (4 + 32 + 120); the 36-byte extension ends at +192,
+        // comfortably inside the 417-byte frame.
         let mut carrier = vec![0u8; frame_len];
         carrier[..4].copy_from_slice(&hdr);
         carrier[36..40].copy_from_slice(b"Xing");
@@ -1837,30 +2118,29 @@ mod tests {
             carrier[52 + i] = ((i * 255) / 99) as u8;
         }
         carrier[152..156].copy_from_slice(&0u32.to_be_bytes()); // quality = 0
-        // LAME extension @ +154 (overlaps last 2 zero bytes of quality).
-        let lame_off = 4 + SIDE_INFO_BYTES_STEREO + 118;
-        assert_eq!(lame_off, 154);
+        // Extension @ +156, right after the quality field.
+        let lame_off = 4 + SIDE_INFO_BYTES_STEREO + 120;
+        assert_eq!(lame_off, 156);
         carrier[lame_off..lame_off + 9].copy_from_slice(b"LAME3.100");
-        // Skip the 2 unmoved bytes ($A3-$A4) — already zero.
-        // Revision/method at +11.
-        carrier[lame_off + 11] = 0x10;
-        // Lowpass at +12.
-        carrier[lame_off + 12] = 196;
-        // Peak amplitude (f32 1.0 = 0x3F80_0000) at +13..+17.
-        carrier[lame_off + 13..lame_off + 17].copy_from_slice(&0x3F80_0000u32.to_be_bytes());
+        // Revision/method at +9.
+        carrier[lame_off + 9] = 0x10;
+        // Lowpass at +10.
+        carrier[lame_off + 10] = 196;
+        // Peak amplitude (f32 1.0 = 0x3F80_0000) at +11..+15.
+        carrier[lame_off + 11..lame_off + 15].copy_from_slice(&0x3F80_0000u32.to_be_bytes());
         // Radio + Audiophile RG.
+        carrier[lame_off + 15..lame_off + 17].copy_from_slice(&0u16.to_be_bytes());
         carrier[lame_off + 17..lame_off + 19].copy_from_slice(&0u16.to_be_bytes());
-        carrier[lame_off + 19..lame_off + 21].copy_from_slice(&0u16.to_be_bytes());
         // Flags/ATH + bitrate.
-        carrier[lame_off + 21] = 0;
-        carrier[lame_off + 22] = 128;
-        // Delay+padding 12+12-bit pack at +23..+26.
+        carrier[lame_off + 19] = 0;
+        carrier[lame_off + 20] = 128;
+        // Delay+padding 12+12-bit pack at +21..+24.
         let b0 = (delay >> 4) as u8;
         let b1 = (((delay & 0x0F) << 4) | ((padding >> 8) & 0x0F)) as u8;
         let b2 = (padding & 0xFF) as u8;
-        carrier[lame_off + 23] = b0;
-        carrier[lame_off + 24] = b1;
-        carrier[lame_off + 25] = b2;
+        carrier[lame_off + 21] = b0;
+        carrier[lame_off + 22] = b1;
+        carrier[lame_off + 23] = b2;
         // Misc/mp3-gain/preset/music-length/music-CRC/tag-CRC all zero.
 
         // n_audio plain frames (zero-filled bodies).
@@ -1957,13 +2237,13 @@ mod tests {
         carrier[40..44].copy_from_slice(&0x0000000Fu32.to_be_bytes());
         carrier[44..48].copy_from_slice(&1u32.to_be_bytes());
         carrier[48..52].copy_from_slice(&(frame_len as u32).to_be_bytes());
-        // TOC + zero quality kept zero; LAME magic at +154.
-        let lame_off = 154usize;
+        // TOC + zero quality kept zero; encoder string at +156.
+        let lame_off = 156usize;
         carrier[lame_off..lame_off + 4].copy_from_slice(b"LAME");
-        // §5 byte pattern at delay+padding offset +23.
-        carrier[lame_off + 23] = 0b0110_1100;
-        carrier[lame_off + 24] = 0b0001_0010;
-        carrier[lame_off + 25] = 0b1101_0010;
+        // §5 byte pattern at delay+padding offset +21.
+        carrier[lame_off + 21] = 0b0110_1100;
+        carrier[lame_off + 22] = 0b0001_0010;
+        carrier[lame_off + 23] = 0b1101_0010;
         // Append a single audio frame so the demuxer terminates.
         let mut audio_frame = vec![0u8; frame_len];
         audio_frame[..4].copy_from_slice(&hdr);
@@ -1975,11 +2255,10 @@ mod tests {
         assert_eq!(lame.zero_padding, 722);
     }
 
-    /// A carrier frame whose encoder string is something other than
-    /// "LAME" (e.g. "Lavc" — a common third-party encoder tag) yields a
-    /// Xing tag but no LAME tag.
+    /// A carrier frame with no encoder string after the Xing fields
+    /// (zero bytes) yields a Xing tag but no extension.
     #[test]
-    fn non_lame_encoder_yields_no_lame_tag() {
+    fn no_encoder_string_yields_no_lame_tag() {
         let raw: u32 =
             (0xFFF << 20) | (1 << 19) | (0b01 << 17) | (1 << 16) | (0b1001 << 12) | (0b00 << 10);
         let hdr = raw.to_be_bytes();
@@ -1990,16 +2269,13 @@ mod tests {
         carrier[40..44].copy_from_slice(&0x0000000Fu32.to_be_bytes());
         carrier[44..48].copy_from_slice(&1u32.to_be_bytes());
         carrier[48..52].copy_from_slice(&(frame_len as u32).to_be_bytes());
-        let lame_off = 154usize;
-        // Write "Lavc" instead of "LAME" — same offset.
-        carrier[lame_off..lame_off + 4].copy_from_slice(b"Lavc");
         let mut audio_frame = vec![0u8; frame_len];
         audio_frame[..4].copy_from_slice(&hdr);
         let mut buf = carrier;
         buf.extend_from_slice(&audio_frame);
         let d = Mp3Demuxer::open(Box::new(Cursor::new(buf))).unwrap();
         assert!(d.xing().is_some(), "Xing tag still present");
-        assert!(d.lame().is_none(), "non-LAME encoder yields no LAME tag");
+        assert!(d.lame().is_none(), "no encoder string, no extension");
         // Trimmed duration must still match gross (no LAME tag = no trim).
         assert_eq!(d.trimmed_duration_samples(), d.streams()[0].duration);
     }

@@ -297,10 +297,8 @@ fn trait_decode_mono(bytes: &[u8]) -> Vec<i16> {
     let mut dec = oxideav_mp3::make_decoder(&params).expect("make_decoder");
     let mut out: Vec<i16> = Vec::new();
     let drain = |a: &oxideav_core::AudioFrame, out: &mut Vec<i16>| {
-        for chunk in a.data[0].as_chunks::<4>().0 {
-            out.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                *chunk,
-            )));
+        for chunk in a.data[0].as_chunks::<2>().0 {
+            out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
     };
     for pkt in mp3_to_packets(bytes) {

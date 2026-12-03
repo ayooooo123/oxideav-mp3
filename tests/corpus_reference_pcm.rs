@@ -24,8 +24,9 @@
 //!   shows up as nrmse orders of magnitude above the bound.
 //!
 //! The Layer II fixture is excluded by design: this crate decodes
-//! Layer III only (the demuxer walks Layer II framing, but there is no
-//! Layer II decoder to differ against).
+//! Layer III only (the demuxer frames Layer II and announces it as
+//! codec `mp2`, but there is no Layer II decoder here to differ
+//! against).
 //!
 //! Skips (with a log line) when the workspace `docs/` tree is absent
 //! (standalone-crate CI checkout), matching `tests/docs_corpus.rs`.
@@ -114,8 +115,9 @@ fn production_decode(path: &std::path::Path, channels: u16, sample_rate: u32) ->
                         "decoder plane count != channel count"
                     );
                     for (ch, plane) in a.data.iter().enumerate() {
-                        for chunk in plane.as_chunks::<4>().0 {
-                            out[ch].push(f32::from_le_bytes(*chunk));
+                        for chunk in plane.as_chunks::<2>().0 {
+                            let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                            out[ch].push(f32::from(v) / 32768.0);
                         }
                     }
                 }

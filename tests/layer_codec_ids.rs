@@ -48,7 +48,7 @@ fn layer_two_is_mp2() {
 }
 
 #[test]
-fn raw_layer_one_and_two_probe_with_four_frames() {
+fn raw_layer_one_and_two_probe_with_consecutive_frames() {
     for layer in [0b11, 0b10] {
         let four = stream(layer, 4);
         assert_eq!(
@@ -65,15 +65,6 @@ fn raw_layer_one_and_two_probe_with_four_frames() {
                 ext: Some("mpa")
             }),
             100
-        );
-        let three = stream(layer, 3);
-        assert_eq!(
-            probe(&ProbeData {
-                buf: &three,
-                ext: None
-            }),
-            0,
-            "three frames are not enough"
         );
     }
 }

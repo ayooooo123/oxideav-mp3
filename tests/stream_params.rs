@@ -42,19 +42,19 @@ enum Out {
     /// A `StreamParams` event: its payload, plus `output_params()` and
     /// the generation at the moment it was returned.
     Event(Box<CodecParameters>, CodecParameters, u64),
-    /// An audio frame: its planes (f32 per channel), and
+    /// An audio frame: its planes (i16 per channel), and
     /// `output_params()` / the generation when it was returned.
-    Audio(Vec<Vec<f32>>, CodecParameters, u64),
+    Audio(Vec<Vec<i16>>, CodecParameters, u64),
 }
 
-fn planes(af: &oxideav_core::AudioFrame) -> Vec<Vec<f32>> {
+fn planes(af: &oxideav_core::AudioFrame) -> Vec<Vec<i16>> {
     af.data
         .iter()
         .map(|p| {
-            p.as_chunks::<4>()
+            p.as_chunks::<2>()
                 .0
                 .iter()
-                .map(|c| f32::from_le_bytes(*c))
+                .map(|c| i16::from_le_bytes(*c))
                 .collect()
         })
         .collect()
@@ -103,7 +103,7 @@ fn decode(pkts: &[Vec<u8>], interleaved: bool) -> Vec<Out> {
 }
 
 /// Just the audio of a standalone decode of one fixture.
-fn standalone(name: &str) -> Vec<Vec<Vec<f32>>> {
+fn standalone(name: &str) -> Vec<Vec<Vec<i16>>> {
     decode(&frames_of(&file(name)), true)
         .into_iter()
         .map(|o| match o {
@@ -119,8 +119,8 @@ fn shape(p: &CodecParameters) -> (Option<u32>, Option<u16>, Option<ChannelLayout
 
 /// Checks the event rules on `out` and returns the audio split into
 /// segments at the events.
-fn check_and_split(out: &[Out]) -> Vec<Vec<Vec<Vec<f32>>>> {
-    let mut segments: Vec<Vec<Vec<Vec<f32>>>> = vec![Vec::new()];
+fn check_and_split(out: &[Out]) -> Vec<Vec<Vec<Vec<i16>>>> {
+    let mut segments: Vec<Vec<Vec<Vec<i16>>>> = vec![Vec::new()];
     let mut gen_now = 0u64;
     let mut prev_shape = None;
     let mut after_event = false;
@@ -136,7 +136,7 @@ fn check_and_split(out: &[Out]) -> Vec<Vec<Vec<Vec<f32>>>> {
                 );
                 assert_eq!(*g, gen_now.wrapping_add(1), "#{i}: one bump per event");
                 assert_ne!(Some(shape(payload)), prev_shape, "#{i}: a real change");
-                assert_eq!(payload.sample_format, Some(SampleFormat::F32P));
+                assert_eq!(payload.sample_format, Some(SampleFormat::S16P));
                 gen_now = *g;
                 after_event = true;
                 segments.push(Vec::new());
@@ -253,12 +253,9 @@ fn chain_packets() -> Vec<Vec<u8>> {
 }
 
 /// Concatenated files: one event per boundary, placed after every frame
-/// of the old file and before the first of the new; once the previous
-/// segment's tail has left the filterbank each segment decodes to
-/// exactly what the file decodes to on its own (the memory carries
-/// across the boundary, as FFmpeg's does: one granule of IMDCT overlap
-/// and 480 samples of synthesis window, so a later segment's first
-/// 1152-sample frame, or first two 576-sample frames, hold it).
+/// of the old file and before the first of the new; each segment decodes
+/// to exactly what the file decodes to on its own (the old shape's
+/// carry-over state does not leak into the new one).
 #[test]
 fn concatenated_files_announce_each_change_once() {
     for interleaved in [true, false] {
@@ -273,16 +270,9 @@ fn concatenated_files_announce_each_change_once() {
             })
             .collect();
         for (k, ((name, rate, ch), seg)) in CHAIN.iter().zip(&segments).enumerate() {
-            let alone = standalone(name);
-            let from = match k {
-                0 => 0,
-                _ if *rate < 32_000 => 2,
-                _ => 1,
-            };
-            assert_eq!(seg.len(), alone.len(), "segment {k} ({name}) frame count");
             assert_eq!(
-                seg[from..],
-                alone[from..],
+                *seg,
+                standalone(name),
                 "segment {k} ({name}) == its standalone decode, interleaved={interleaved}"
             );
             if k > 0 {
@@ -329,9 +319,7 @@ fn stereo_dual_channel_switch_follows_the_layout() {
         .unwrap();
     assert_eq!(ev.channel_layout, Some(ChannelLayout::DiscreteN(2)));
     assert_eq!(ev.channels, Some(2));
-    // The second segment's first frame holds the first segment's tail.
-    assert_eq!(segments[1].len(), segments[0].len());
-    assert_eq!(segments[1][1..], segments[0][1..], "same PCM, new layout");
+    assert_eq!(segments[1], segments[0], "same PCM, new layout");
 }
 
 /// `reset()` (a seek): a different shape after it is announced before the

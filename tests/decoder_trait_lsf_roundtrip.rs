@@ -199,15 +199,11 @@ fn trait_decode_lsf_stereo(bytes: &[u8]) -> (Vec<i16>, Vec<i16>) {
                         2 * (a.samples as usize),
                         "plane bytes = 2 × sample count (S16 LE)"
                     );
-                    for chunk in a.data[0].as_chunks::<4>().0 {
-                        out_l.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                            *chunk,
-                        )));
+                    for chunk in a.data[0].as_chunks::<2>().0 {
+                        out_l.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                     }
-                    for chunk in a.data[1].as_chunks::<4>().0 {
-                        out_r.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                            *chunk,
-                        )));
+                    for chunk in a.data[1].as_chunks::<2>().0 {
+                        out_r.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                     }
                 }
                 Ok(other) => panic!("non-audio frame: {other:?}"),
@@ -220,15 +216,11 @@ fn trait_decode_lsf_stereo(bytes: &[u8]) -> (Vec<i16>, Vec<i16>) {
     loop {
         match dec.receive_frame() {
             Ok(Frame::Audio(a)) => {
-                for chunk in a.data[0].as_chunks::<4>().0 {
-                    out_l.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                        *chunk,
-                    )));
+                for chunk in a.data[0].as_chunks::<2>().0 {
+                    out_l.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                 }
-                for chunk in a.data[1].as_chunks::<4>().0 {
-                    out_r.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                        *chunk,
-                    )));
+                for chunk in a.data[1].as_chunks::<2>().0 {
+                    out_r.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                 }
             }
             Ok(other) => panic!("non-audio frame on flush: {other:?}"),
@@ -355,29 +347,21 @@ fn registry_built_decoder_handles_lsf_stereo_packets() {
         while let Ok(Frame::Audio(a)) = dec.receive_frame() {
             assert_eq!(a.data.len(), 2);
             assert_eq!(a.samples as usize, PCM_PER_GRANULE);
-            for chunk in a.data[0].as_chunks::<4>().0 {
-                out_l.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                    *chunk,
-                )));
+            for chunk in a.data[0].as_chunks::<2>().0 {
+                out_l.push(i16::from_le_bytes([chunk[0], chunk[1]]));
             }
-            for chunk in a.data[1].as_chunks::<4>().0 {
-                out_r.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                    *chunk,
-                )));
+            for chunk in a.data[1].as_chunks::<2>().0 {
+                out_r.push(i16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }
     }
     dec.flush().expect("flush");
     while let Ok(Frame::Audio(a)) = dec.receive_frame() {
-        for chunk in a.data[0].as_chunks::<4>().0 {
-            out_l.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                *chunk,
-            )));
+        for chunk in a.data[0].as_chunks::<2>().0 {
+            out_l.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
-        for chunk in a.data[1].as_chunks::<4>().0 {
-            out_r.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                *chunk,
-            )));
+        for chunk in a.data[1].as_chunks::<2>().0 {
+            out_r.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
     }
     assert_eq!(out_l, l_direct);

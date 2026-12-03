@@ -1,7 +1,3 @@
-// MIT, except `Reservoir::assemble_over_gap` and
-// `decode_scalefactors_after_gap`, which follow FFmpeg 2da55bf
-// libavcodec/mpegaudiodec_template.c `mp_decode_layer3` (Copyright (c)
-// 2001, 2002 Fabrice Bellard; LGPL-2.1-or-later, see LICENSE-LGPL).
 //! Layer III **scalefactor decode** — the main-data stage between
 //! side-information parsing and Huffman decoding.
 //!
@@ -275,26 +271,6 @@ impl Reservoir {
         run.extend_from_slice(frame_main_data);
         self.push_and_trim(frame_main_data);
         Ok(run)
-    }
-
-    /// [`Reservoir::assemble`] that never fails: when `main_data_begin`
-    /// reaches back past the bytes buffered (the stream started or
-    /// resumed inside a reservoir), the run starts with zero bytes in
-    /// place of the missing history. Returns the run and how many bytes
-    /// were missing; FFmpeg's `mp_decode_layer3` then zeroes the leading
-    /// granules whose data lies in them and decodes the rest.
-    pub fn assemble_over_gap(
-        &mut self,
-        main_data_begin: usize,
-        frame_main_data: &[u8],
-    ) -> (Vec<u8>, usize) {
-        let missing = main_data_begin.saturating_sub(self.buf.len());
-        let carry_start = self.buf.len() - (main_data_begin - missing);
-        let mut run = vec![0u8; missing];
-        run.extend_from_slice(&self.buf[carry_start..]);
-        run.extend_from_slice(frame_main_data);
-        self.push_and_trim(frame_main_data);
-        (run, missing)
     }
 
     fn push_and_trim(&mut self, frame_main_data: &[u8]) {
@@ -624,19 +600,19 @@ pub(crate) fn read_mpeg1_granule_channel(
             for band in sf.long.iter_mut().take(8) {
                 *band = r.read(u32::from(slen1)) as u8;
             }
-            for sfb in 3..12 {
+            for (sfb, row) in sf.short.iter_mut().enumerate().take(12).skip(3) {
                 let slen = if sfb < 6 { slen1 } else { slen2 };
-                for win in 0..SHORT_WINDOWS {
-                    sf.short[sfb][win] = r.read(u32::from(slen)) as u8;
+                for v in row.iter_mut().take(SHORT_WINDOWS) {
+                    *v = r.read(u32::from(slen)) as u8;
                 }
             }
         } else {
             // Pure short: sfb 0..6 at slen1, sfb 6..12 at slen2, each
             // over three windows.
-            for sfb in 0..SHORT_SFB {
+            for (sfb, row) in sf.short.iter_mut().enumerate().take(SHORT_SFB) {
                 let slen = if sfb < 6 { slen1 } else { slen2 };
-                for win in 0..SHORT_WINDOWS {
-                    sf.short[sfb][win] = r.read(u32::from(slen)) as u8;
+                for v in row.iter_mut().take(SHORT_WINDOWS) {
+                    *v = r.read(u32::from(slen)) as u8;
                 }
             }
         }
@@ -711,6 +687,56 @@ pub(crate) fn read_lsf_channel(
 
     sf
 }
+
+/// The value that marks an **illegal intensity position** in each
+/// scalefactor slot of the right channel of an LSF intensity-stereo
+/// granule, laid out like the scalefactors themselves.
+///
+/// ISO/IEC 13818-3 §2.4.3.2: "the maximum value for intensity position
+/// will indicate an illegal intensity position" — the largest value
+/// the band's `slen` bits can hold, so it differs per partition. A
+/// partition with `slen == 0` transmits nothing: its positions are
+/// zero (§2.4.3.4, "resulting in an intensity position of zero") and
+/// no value is illegal there, recorded as [`NO_ILLEGAL_POSITION`].
+pub(crate) fn lsf_illegal_intensity_positions(gc: &GranuleChannel) -> ScaleFactors {
+    let params = lsf_scale_params(
+        gc.scalefac_compress,
+        gc.block_type,
+        gc.mixed_block_flag,
+        true,
+    );
+    let mut marks = ScaleFactors {
+        long: [NO_ILLEGAL_POSITION; LONG_SFB],
+        short: [[NO_ILLEGAL_POSITION; SHORT_WINDOWS]; SHORT_SFB],
+        ..ScaleFactors::default()
+    };
+    let short = gc.window_switching_flag && gc.block_type == BlockType::Short;
+    let fill = |sink: &mut dyn ScaleFactorSink| {
+        for p in 0..4 {
+            let mark = match params.slen[p] {
+                0 => NO_ILLEGAL_POSITION,
+                slen => (1u8 << slen) - 1,
+            };
+            for _ in 0..params.nr_of_sfb[p] {
+                sink.put(mark);
+            }
+        }
+    };
+    if short {
+        if gc.mixed_block_flag {
+            fill(&mut LsfMixedShortWriter::new(&mut marks));
+        } else {
+            fill(&mut LsfShortWriter::new(&mut marks));
+        }
+    } else {
+        fill(&mut LsfLongWriter::new(&mut marks));
+    }
+    marks
+}
+
+/// "No position is illegal in this band" (see
+/// [`lsf_illegal_intensity_positions`]); no scalefactor reaches it.
+pub(crate) const NO_ILLEGAL_POSITION: u8 = u8::MAX;
 
 /// A sink that places successive scalefactor values into the right slot
 /// of a [`ScaleFactors`] as the LSF four-partition reader walks them.
@@ -841,17 +867,17 @@ pub(crate) fn write_mpeg1_granule_channel(
             for &band in sf.long.iter().take(8) {
                 w.write(u32::from(band), u32::from(slen1));
             }
-            for sfb in 3..12 {
+            for (sfb, row) in sf.short.iter().enumerate().take(12).skip(3) {
                 let slen = if sfb < 6 { slen1 } else { slen2 };
-                for win in 0..SHORT_WINDOWS {
-                    w.write(u32::from(sf.short[sfb][win]), u32::from(slen));
+                for &v in row.iter().take(SHORT_WINDOWS) {
+                    w.write(u32::from(v), u32::from(slen));
                 }
             }
         } else {
-            for sfb in 0..SHORT_SFB {
+            for (sfb, row) in sf.short.iter().enumerate().take(SHORT_SFB) {
                 let slen = if sfb < 6 { slen1 } else { slen2 };
-                for win in 0..SHORT_WINDOWS {
-                    w.write(u32::from(sf.short[sfb][win]), u32::from(slen));
+                for &v in row.iter().take(SHORT_WINDOWS) {
+                    w.write(u32::from(v), u32::from(slen));
                 }
             }
         }
@@ -862,9 +888,9 @@ pub(crate) fn write_mpeg1_granule_channel(
             if reuse {
                 continue;
             }
-            for sfb in lo..hi {
+            for (sfb, &v) in sf.long.iter().enumerate().take(hi).skip(lo) {
                 let slen = mpeg1_long_band_slen(sfb, slen1, slen2);
-                w.write(u32::from(sf.long[sfb]), u32::from(slen));
+                w.write(u32::from(v), u32::from(slen));
             }
         }
     }
@@ -898,15 +924,15 @@ pub(crate) fn write_lsf_channel(
             for &v in sf.long.iter().take(6) {
                 values.push(v);
             }
-            for sfb in 3..SHORT_SFB {
-                for win in 0..SHORT_WINDOWS {
-                    values.push(sf.short[sfb][win]);
+            for row in sf.short.iter().take(SHORT_SFB).skip(3) {
+                for &v in row.iter().take(SHORT_WINDOWS) {
+                    values.push(v);
                 }
             }
         } else {
-            for sfb in 0..SHORT_SFB {
-                for win in 0..SHORT_WINDOWS {
-                    values.push(sf.short[sfb][win]);
+            for row in sf.short.iter().take(SHORT_SFB) {
+                for &v in row.iter().take(SHORT_WINDOWS) {
+                    values.push(v);
                 }
             }
         }
@@ -958,32 +984,6 @@ pub fn decode_scalefactors(
     side_info: &SideInfo,
     main_data: &[u8],
 ) -> Result<FrameScaleFactors, ScaleFactorError> {
-    decode_scalefactors_after_gap(
-        header,
-        side_info,
-        main_data,
-        0,
-        &[ScaleFactors::default(); 2],
-    )
-}
-
-/// [`decode_scalefactors`] for a frame whose first `zeroed` granules lie
-/// in reservoir history the decoder never saw (see
-/// [`Reservoir::assemble_over_gap`]). As FFmpeg's `mp_decode_layer3` does,
-/// nothing is read for those granules (their `part2_3_length` bits are
-/// skipped), and granule 0 keeps the scalefactors it last decoded,
-/// `previous_granule0`, which a later granule's `scfsi` then reuses.
-///
-/// # Errors
-///
-/// As [`decode_scalefactors`].
-pub fn decode_scalefactors_after_gap(
-    header: &Mp3FrameHeader,
-    side_info: &SideInfo,
-    main_data: &[u8],
-    zeroed: usize,
-    previous_granule0: &[ScaleFactors; 2],
-) -> Result<FrameScaleFactors, ScaleFactorError> {
     let mut r = MainDataReader::new(main_data);
     let mut out = FrameScaleFactors {
         granules: [[ScaleFactors::default(); 2]; 2],
@@ -991,7 +991,6 @@ pub fn decode_scalefactors_after_gap(
         channels: side_info.channels,
         part2_bits: [[0; 2]; 2],
     };
-    out.granules[0] = *previous_granule0;
 
     let nch = side_info.channels as usize;
     let ngr = side_info.granule_count as usize;
@@ -1012,12 +1011,6 @@ pub fn decode_scalefactors_after_gap(
     match header.version {
         MpegVersion::Mpeg1 => {
             for gr in 0..ngr {
-                if gr < zeroed {
-                    for ch in 0..nch {
-                        skip_bits(&mut r, side_info.granules[gr][ch].part2_3_length as usize);
-                    }
-                    continue;
-                }
                 for ch in 0..nch {
                     let gc = &side_info.granules[gr][ch];
                     let prev = if gr == 1 {
@@ -1049,7 +1042,7 @@ pub fn decode_scalefactors_after_gap(
         // `MpegVersion` doc-comment).
         MpegVersion::Mpeg2 | MpegVersion::Mpeg25 => {
             // LSF: exactly one granule.
-            for ch in (0..nch).filter(|_| zeroed == 0) {
+            for ch in 0..nch {
                 let gc = &side_info.granules[0][ch];
                 let is_intensity_right = intensity && ch == 1;
                 let start_bit = r.bit_pos();
@@ -1320,13 +1313,9 @@ mod tests {
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
         assert_eq!(fsf.granule_count, 2);
         assert_eq!(fsf.channels, 1);
-        for gr in 0..2 {
-            for sfb in 0..21 {
-                assert_eq!(
-                    fsf.granules[gr][0].long[sfb],
-                    (sfb % 2) as u8,
-                    "gr{gr} sfb{sfb}"
-                );
+        for (gr, g) in fsf.granules.iter().enumerate().take(2) {
+            for (sfb, &v) in g[0].long.iter().enumerate().take(21) {
+                assert_eq!(v, (sfb % 2) as u8, "gr{gr} sfb{sfb}");
             }
         }
     }
@@ -1356,15 +1345,15 @@ mod tests {
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
 
         // gr0 all ones.
-        for sfb in 0..21 {
-            assert_eq!(fsf.granules[0][0].long[sfb], 1, "gr0 sfb{sfb}");
+        for (sfb, &v) in fsf.granules[0][0].long.iter().enumerate().take(21) {
+            assert_eq!(v, 1, "gr0 sfb{sfb}");
         }
         // gr1: reused groups (0..6 and 11..16) keep gr0's value (1);
         // transmitted groups (6..11 and 16..21) are 0.
-        for sfb in 0..21 {
+        for (sfb, &v) in fsf.granules[1][0].long.iter().enumerate().take(21) {
             let reused = (0..6).contains(&sfb) || (11..16).contains(&sfb);
             let expect = if reused { 1 } else { 0 };
-            assert_eq!(fsf.granules[1][0].long[sfb], expect, "gr1 sfb{sfb}");
+            assert_eq!(v, expect, "gr1 sfb{sfb}");
         }
     }
 
@@ -1386,12 +1375,12 @@ mod tests {
         }
         let md = w.finish();
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
-        for gr in 0..2 {
-            for sfb in 0..11 {
-                assert_eq!(fsf.granules[gr][0].long[sfb], 1, "gr{gr} sfb{sfb} slen1");
+        for (gr, g) in fsf.granules.iter().enumerate().take(2) {
+            for (sfb, &v) in g[0].long.iter().enumerate().take(11) {
+                assert_eq!(v, 1, "gr{gr} sfb{sfb} slen1");
             }
-            for sfb in 11..21 {
-                assert_eq!(fsf.granules[gr][0].long[sfb], 5, "gr{gr} sfb{sfb} slen2");
+            for (sfb, &v) in g[0].long.iter().enumerate().take(21).skip(11) {
+                assert_eq!(v, 5, "gr{gr} sfb{sfb} slen2");
             }
         }
     }
@@ -1458,15 +1447,15 @@ mod tests {
         }
         let md = w2.finish();
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
-        for gr in 0..2 {
-            let g = &fsf.granules[gr][0];
+        for (gr, row) in fsf.granules.iter().enumerate().take(2) {
+            let g = &row[0];
             // long array all zero for pure short.
             assert_eq!(g.long, [0u8; LONG_SFB]);
-            for sfb in 0..6 {
-                assert_eq!(g.short[sfb], [0, 1, 0], "gr{gr} sfb{sfb} slen1");
+            for (sfb, v) in g.short.iter().enumerate().take(6) {
+                assert_eq!(*v, [0, 1, 0], "gr{gr} sfb{sfb} slen1");
             }
-            for sfb in 6..12 {
-                assert_eq!(g.short[sfb], [2, 3, 4], "gr{gr} sfb{sfb} slen2");
+            for (sfb, v) in g.short.iter().enumerate().take(12).skip(6) {
+                assert_eq!(*v, [2, 3, 4], "gr{gr} sfb{sfb} slen2");
             }
             assert!(!g.preflag, "short blocks never set preflag");
         }
@@ -1526,23 +1515,23 @@ mod tests {
         }
         let md = w2.finish();
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
-        for gr in 0..2 {
-            let g = &fsf.granules[gr][0];
+        for (gr, row) in fsf.granules.iter().enumerate().take(2) {
+            let g = &row[0];
             // First 8 long bands are 1; bands 8..21 stay 0.
-            for sfb in 0..8 {
-                assert_eq!(g.long[sfb], 1, "gr{gr} long sfb{sfb}");
+            for (sfb, &v) in g.long.iter().enumerate().take(8) {
+                assert_eq!(v, 1, "gr{gr} long sfb{sfb}");
             }
-            for sfb in 8..21 {
-                assert_eq!(g.long[sfb], 0, "gr{gr} long sfb{sfb} untouched");
+            for (sfb, &v) in g.long.iter().enumerate().take(21).skip(8) {
+                assert_eq!(v, 0, "gr{gr} long sfb{sfb} untouched");
             }
             // short bands 0..3 untouched (mixed uses long there).
-            for sfb in 0..3 {
-                assert_eq!(g.short[sfb], [0, 0, 0], "gr{gr} short sfb{sfb}");
+            for (sfb, v) in g.short.iter().enumerate().take(3) {
+                assert_eq!(*v, [0, 0, 0], "gr{gr} short sfb{sfb}");
             }
-            for sfb in 3..12 {
-                for win in 0..3 {
+            for (sfb, row) in g.short.iter().enumerate().take(12).skip(3) {
+                for (win, &v) in row.iter().enumerate().take(3) {
                     let expect = ((sfb as u32 + win as u32) & 1) as u8;
-                    assert_eq!(g.short[sfb][win], expect, "gr{gr} short sfb{sfb} win{win}");
+                    assert_eq!(v, expect, "gr{gr} short sfb{sfb} win{win}");
                 }
             }
         }
@@ -1705,17 +1694,17 @@ mod tests {
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
         assert_eq!(fsf.granule_count, 1);
         let g = &fsf.granules[0][0];
-        for sfb in 0..6 {
-            assert_eq!(g.long[sfb], 1, "p1 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(6) {
+            assert_eq!(v, 1, "p1 sfb{sfb}");
         }
-        for sfb in 6..11 {
-            assert_eq!(g.long[sfb], 0, "p2 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(11).skip(6) {
+            assert_eq!(v, 0, "p2 sfb{sfb}");
         }
-        for sfb in 11..16 {
-            assert_eq!(g.long[sfb], 5, "p3 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(16).skip(11) {
+            assert_eq!(v, 5, "p3 sfb{sfb}");
         }
-        for sfb in 16..21 {
-            assert_eq!(g.long[sfb], 3, "p4 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(21).skip(16) {
+            assert_eq!(v, 3, "p4 sfb{sfb}");
         }
         assert!(!g.preflag);
     }
@@ -1738,11 +1727,11 @@ mod tests {
         let fsf = decode_scalefactors(&hdr, &si, &md).unwrap();
         let g = &fsf.granules[0][0];
         assert!(g.preflag);
-        for sfb in 0..11 {
-            assert_eq!(g.long[sfb], 7, "p1 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(11) {
+            assert_eq!(v, 7, "p1 sfb{sfb}");
         }
-        for sfb in 11..21 {
-            assert_eq!(g.long[sfb], 2, "p2 sfb{sfb}");
+        for (sfb, &v) in g.long.iter().enumerate().take(21).skip(11) {
+            assert_eq!(v, 2, "p2 sfb{sfb}");
         }
     }
 

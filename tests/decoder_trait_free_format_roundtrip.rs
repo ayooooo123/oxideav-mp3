@@ -114,10 +114,8 @@ fn decode_via_trait(packets: &[Packet], sample_rate: u32, channels: u16) -> Vec<
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => {
                     for plane in &a.data {
-                        for chunk in plane.as_chunks::<4>().0 {
-                            out.push(oxideav_mp3::synth::pcm_f32_to_i16(f32::from_le_bytes(
-                                *chunk,
-                            )));
+                        for chunk in plane.as_chunks::<2>().0 {
+                            out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                         }
                     }
                 }
